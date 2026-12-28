@@ -1,0 +1,25 @@
+# Test data - NEVER commit
+.testdata/
+
+# Python / uv
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# Nix
+result
+result-*
+
+# Runtime / local state
+*.db
+*.db-shm
+*.db-wal
+.tsugiki/
+*.tmp.ts

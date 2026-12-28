@@ -1,0 +1,95 @@
+{
+  "nodes": {
+    "ariblib-src": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1794429091,
+        "narHash": "sha256-yFcP9bPGm0vISmDTcKV1VESh1XQj3rps+S+tE5gjZgI=",
+        "owner": "tsukumijima",
+        "repo": "ariblib",
+        "rev": "bb3c696ffa09ca138410bb53166579b279131939",
+        "type": "github"
+      },
+      "original": {
+        "owner": "tsukumijima",
+        "repo": "ariblib",
+        "type": "github"
+      }
+    },
+    "flake-utils": {
+      "inputs": {
+        "systems": "systems"
+      },
+      "locked": {
+        "lastModified": 1794427683,
+        "narHash": "sha256-o7ey9gEilsxaifqJWnBDlYSKbNWYQYtKwDyXeZU2kaU=",
+        "owner": "numtide",
+        "repo": "flake-utils",
+        "rev": "cd489559845d81f673a12885576016c65cbe9363",
+        "type": "github"
+      },
+      "original": {
+        "owner": "numtide",
+        "repo": "flake-utils",
+        "type": "github"
+      }
+    },
+    "nixpkgs": {
+      "locked": {
+        "lastModified": 1798263493,
+        "narHash": "sha256-Xzd94Vb2UCVgPn2bCJ3LAsga+oRiIb8/d8sUdNqcZNY=",
+        "owner": "NixOS",
+        "repo": "nixpkgs",
+        "rev": "dc6ea0273c338051f4e9a3cbfc6f6525e1a04aa0",
+        "type": "github"
+      },
+      "original": {
+        "owner": "NixOS",
+        "ref": "nixpkgs-unstable",
+        "repo": "nixpkgs",
+        "type": "github"
+      }
+    },
+    "root": {
+      "inputs": {
+        "ariblib-src": "ariblib-src",
+        "flake-utils": "flake-utils",
+        "nixpkgs": "nixpkgs",
+        "silero-vad-src": "silero-vad-src"
+      }
+    },
+    "silero-vad-src": {
+      "flake": false,
+      "locked": {
+        "lastModified": 1795707856,
+        "narHash": "sha256-L5M3d5TVDs6leDsePoCCHK4KZHJIYxk+Gixt5doGAiU=",
+        "owner": "snakers4",
+        "repo": "silero-vad",
+        "rev": "446da2ad95fc90d67a3b12e12ea3f5410b9b3ec4",
+        "type": "github"
+      },
+      "original": {
+        "owner": "snakers4",
+        "repo": "silero-vad",
+        "type": "github"
+      }
+    },
+    "systems": {
+      "locked": {
+        "lastModified": 1791244623,
+        "narHash": "sha256-uuanbkFk8a313Zfrxdcz8Us/yQtaxNnKJtX8v0ZPpd8=",
+        "owner": "nix-systems",
+        "repo": "default",
+        "rev": "d36eeed142f88b5a636f2e3856a53c61654cf29b",
+        "type": "github"
+      },
+      "original": {
+        "owner": "nix-systems",
+        "repo": "default",
+        "type": "github"
+      }
+    }
+  },
+  "root": "root",
+  "version": 7
+}
