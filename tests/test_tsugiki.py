@@ -562,3 +562,87 @@ def test_syoboi_bs4k_and_subchannel_lookup() -> None:
 
 
 
+def test_scan_caption_stream_keeps_complete_pes_before_packet_loss(tmp_path: Path) -> None:
+    """A lost packet after a complete PES must not discard it."""
+    from tsugiki.ts.inspect import _scan_caption_stream
+
+    pid = 0x0145
+    pes_list = [
+        build_management_caption_pes(90000 * 10),
+        build_clear_caption_pes(90000 * 11),
+        build_management_caption_pes(90000 * 12),
+        build_clear_caption_pes(90000 * 13),
+        build_clear_caption_pes(90000 * 14),
+        build_management_caption_pes(90000 * 15),
+    ]
+    packets: list[bytes] = []
+    cc = 0
+    for idx, pes in enumerate(pes_list):
+        pkts, new_cc = packetize_pes(pes, pid, cc)
+        if idx not in (2, 4):
+            packets.extend(pkts)
+        cc = new_cc
+    path = tmp_path / "loss.ts"
+    path.write_bytes(b"".join(packets))
+
+    captions, *_ = _scan_caption_stream(path, pid)
+    assert [c.pts_unwrapped // 90000 for c in captions] == [10, 11, 13, 15]
+    assert [c.is_management for c in captions] == [True, False, False, True]
+
+
+def test_vad_alignment_short_part_contradicting_global_prior() -> None:
+    """A short part must not be forced onto the global prior when an excluded gap precedes later parts."""
+    rng = np.random.default_rng(3)
+    fps = ALIGN_FPS
+    src_dur = 520.0
+    caps: list[CaptionPES] = []
+    speech_intervals: list[tuple[float, float]] = []
+    t = 22.0
+    while t < 470.0:
+        dur = float(rng.uniform(1.2, 2.8))
+        n_chars = max(5, int(round(dur / 0.14)))
+        caps.append(
+            CaptionPES(
+                pts_unwrapped=int(round((t - 0.5) * PTS_HZ)),
+                pcr_unwrapped=None,
+                raw_pes=b"",
+                data_group_id=1,
+                is_management=False,
+                is_clear_only=False,
+                text="あ" * n_chars,
+            )
+        )
+        speech_intervals.append((t, t + dur))
+        t += dur + float(rng.uniform(1.0, 4.0))
+
+    cap_sig = build_caption_activity(caps, src_anchor_pcr=0, src_duration=src_dur, fps=fps)
+
+    def make_part_vad(src_lo: float, src_hi: float) -> np.ndarray:
+        n = int(round((src_hi - src_lo) * fps))
+        arr = np.zeros(n, dtype=np.float32)
+        for s0, s1 in speech_intervals:
+            i0 = max(0, int(round((s0 - src_lo) * fps)))
+            i1 = min(n, int(round((s1 - src_lo) * fps)))
+            if i1 > i0:
+                arr[i0:i1] = 0.95
+        return arr
+
+    part_a = ProgramPart(start=30.0, end=60.0, names=["A"])
+    part_b = ProgramPart(start=100.0, end=300.0, names=["B"])
+    part_c = ProgramPart(start=340.0, end=540.0, names=["C"])
+    res = align_captions_to_vad_parts(
+        cap_sig,
+        [
+            (part_a, make_part_vad(20.0, 50.0)),
+            (part_b, make_part_vad(60.0, 260.0)),
+            (part_c, make_part_vad(260.0, 460.0)),
+        ],
+        src_duration=src_dur,
+        tgt_duration=600.0,
+        fps=fps,
+    )
+    offsets = [round(s.offset, 1) for s in res.segments]
+    assert len(offsets) == 3
+    assert abs(offsets[0] - 10.0) <= 0.15
+    assert abs(offsets[1] - 40.0) <= 0.15
+    assert abs(offsets[2] - 80.0) <= 0.15

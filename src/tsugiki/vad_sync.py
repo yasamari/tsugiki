@@ -375,6 +375,27 @@ def align_captions_to_vad_parts(
                 use_global_prior = False
                 break
 
+    if use_global_prior:
+        # A confident peak on a short part that contradicts the global prior invalidates it.
+        tol_frames = int(round(3.5 * fps))
+        for idx, peaks in indep_peaks.items():
+            if idx in major_indices or not peaks:
+                continue
+            top_k, top_corr, top_z = max(peaks, key=lambda p: p[1])
+            if top_z >= 4.0 and top_corr >= 0.30 and abs(top_k - (global_k + cum_u[idx])) > tol_frames:
+                logger.debug(
+                    "VAD Stage 1 global prior rejected: minor part %d (%s) has a strong independent peak "
+                    "at %.2fs (corr=%.3f, z=%.1f) vs expected %.2fs",
+                    idx,
+                    smoothed_parts[idx][0].label,
+                    top_k / fps,
+                    top_corr,
+                    top_z,
+                    (global_k + cum_u[idx]) / fps,
+                )
+                use_global_prior = False
+                break
+
     chosen_by_idx: dict[int, tuple[int, float]] = {}
 
     if use_global_prior:

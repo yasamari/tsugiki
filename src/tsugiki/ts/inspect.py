@@ -222,6 +222,7 @@ def _scan_caption_stream(
 
             cc = continuity_counter(pkt)
             discont = bool(has_adaptation(pkt) and pkt[4] > 0 and (pkt[5] & 0x80))
+            is_pusi = payload_unit_start_indicator(pkt)
             if last_cc is not None and not discont:
                 if cc == last_cc:
                     continue
@@ -230,13 +231,20 @@ def _scan_caption_stream(
             last_cc = cc
 
             _, cur = get_payload(pkt)
-            if payload_unit_start_indicator(pkt):
+            if is_pusi:
                 if pes_buf:
                     finalize_pes(bytes(pes_buf), pes_arrival_pcr)
                 pes_buf = bytearray(cur)
                 pes_arrival_pcr = last_pcr_u
             elif pes_buf:
                 pes_buf.extend(cur)
+
+            # Finalize as soon as the declared PES length has arrived.
+            if len(pes_buf) >= 6 and pes_buf[0:3] == b"\x00\x00\x01":
+                declared = int.from_bytes(pes_buf[4:6], "big")
+                if declared > 0 and len(pes_buf) >= declared + 6:
+                    finalize_pes(bytes(pes_buf), pes_arrival_pcr)
+                    pes_buf = bytearray()
 
     if pes_buf:
         finalize_pes(bytes(pes_buf), pes_arrival_pcr)

@@ -164,7 +164,11 @@ def _schedule_captions(
                 )
             )
 
-    scheduled.sort(key=lambda s: (s.inject_pcr, 0 if s.is_management else 1, s.target_pts))
+    # Keep PTS non-decreasing in emission order.
+    scheduled.sort(key=lambda s: (s.target_pts, 0 if s.is_management else 1, s.inject_pcr))
+    for i in range(len(scheduled) - 2, -1, -1):
+        if scheduled[i].inject_pcr > scheduled[i + 1].inject_pcr:
+            scheduled[i].inject_pcr = scheduled[i + 1].inject_pcr
     return scheduled, dropped
 
 
