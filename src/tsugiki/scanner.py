@@ -17,6 +17,7 @@ from tsugiki.audio_sync import synchronize_ts_audio
 from tsugiki.chapters import find_chapter_file
 from tsugiki.config import TsugikiConfig
 from tsugiki.models import InjectionResult, TSMetadata
+from tsugiki.progress import NullProgressReporter, ProgressReporter, ScanSummary
 from tsugiki.state import RecordingRow, StateStore
 from tsugiki.syoboi import SyoboiClient
 from tsugiki.ts import extract_captions, inject_captions, inspect_ts
@@ -114,6 +115,7 @@ class TsugikiScanner:
             service_ch_ids=cfg.service_ch_ids,
             request_interval_seconds=cfg.syoboi_request_interval_seconds,
         )
+        self.last_summary = ScanSummary()
 
     def close(self) -> None:
         self.syoboi.close()
@@ -210,101 +212,135 @@ class TsugikiScanner:
         paths: Sequence[Path],
         *,
         chunk_size: int = INDEX_CHUNK_SIZE,
+        progress: ProgressReporter | None = None,
+        summary: ScanSummary | None = None,
     ) -> list[RecordingRow]:
         """Inspect settled TS files (fast sampled index) and batch-resolve via Syoboi Calendar.
 
         Processes files in chunks so progress is committed incrementally to SQLite and
         interrupted library scans resume cleanly.
         """
+        rep = progress if progress is not None else NullProgressReporter()
+        log_detail = logger.debug if rep.is_live else logger.info
+
         rows: list[RecordingRow] = []
         total = len(paths)
+        if total == 0:
+            return rows
+
         step = max(1, chunk_size)
-
-        for start in range(0, total, step):
-            chunk = paths[start : start + step]
-            if total > step:
-                logger.info(
-                    "Indexing chunk %d..%d / %d file(s)...",
-                    start + 1,
-                    min(start + step, total),
-                    total,
-                )
-            pending: list[tuple[TSMetadata, float]] = []
-
-            for raw_path in chunk:
-                path = raw_path.resolve()
-                if not path.exists():
-                    continue
-                st = path.stat()
-                if self.store.is_unchanged(path, st.st_size, st.st_mtime):
-                    existing = self.store.get(path)
-                    if existing is not None:
-                        rows.append(existing)
-                    continue
-
-                logger.info("Indexing TS file: %s", path.name)
-                try:
-                    meta = inspect_ts(
-                        path,
-                        scan_captions=True,
-                        fast_index=True,
-                        skip_captions_if=self._is_meta_excluded,
+        rep.on_index_start(total)
+        try:
+            for start in range(0, total, step):
+                chunk = paths[start : start + step]
+                if total > step:
+                    log_detail(
+                        "Indexing chunk %d..%d / %d file(s)...",
+                        start + 1,
+                        min(start + step, total),
+                        total,
                     )
-                except Exception as exc:
-                    logger.exception("Failed to inspect TS %s: %s", path.name, exc)
-                    continue
+                pending: list[tuple[TSMetadata, float]] = []
 
-                if self._is_meta_excluded(meta):
-                    logger.info(
-                        "Skipping excluded channel %r (SID=%s): %s",
-                        meta.service_name,
-                        meta.program_number,
-                        path.name,
-                    )
-                    rows.append(self.store.upsert_indexed(meta, None, mtime=st.st_mtime, status="excluded"))
-                    continue
+                for raw_path in chunk:
+                    path = raw_path.resolve()
+                    if not path.exists():
+                        rep.on_index_item("skipped")
+                        continue
+                    st = path.stat()
+                    if self.store.is_unchanged(path, st.st_size, st.st_mtime):
+                        existing = self.store.get(path)
+                        if existing is not None:
+                            rows.append(existing)
+                        rep.on_index_item("skipped")
+                        continue
 
-                pending.append((meta, st.st_mtime))
-
-            if not pending:
-                continue
-
-            resolutions = self.syoboi.resolve_recordings([meta for meta, _ in pending])
-            for (meta, mtime), res in zip(pending, resolutions, strict=True):
-                if res.error is not None:
-                    rows.append(
-                        self.store.upsert_indexed(
-                            meta, None, mtime=mtime, status="lookup_error", error_message=res.error
+                    rep.on_inspect_file(path)
+                    log_detail("Indexing TS file: %s", path.name)
+                    try:
+                        meta = inspect_ts(
+                            path,
+                            scan_captions=True,
+                            fast_index=True,
+                            skip_captions_if=self._is_meta_excluded,
                         )
-                    )
+                    except Exception as exc:
+                        logger.exception("Failed to inspect TS %s: %s", path.name, exc)
+                        if summary is not None:
+                            summary.inspect_errors += 1
+                        rep.on_index_item("inspect_error")
+                        continue
+
+                    if self._is_meta_excluded(meta):
+                        log_detail(
+                            "Skipping excluded channel %r (SID=%s): %s",
+                            meta.service_name,
+                            meta.program_number,
+                            path.name,
+                        )
+                        rows.append(self.store.upsert_indexed(meta, None, mtime=st.st_mtime, status="excluded"))
+                        if summary is not None:
+                            summary.newly_indexed += 1
+                            summary.excluded += 1
+                        rep.on_index_item("excluded")
+                        continue
+
+                    pending.append((meta, st.st_mtime))
+                    rep.on_index_item("inspected")
+
+                if not pending:
                     continue
 
-                match = res.match
-                if match is not None:
-                    logger.info(
-                        "Matched %s -> TID=%d #%d (%s) ch=%s(ChID=%d, SID=%d) Δt=%.0fs has_caption=%s (%d stmts)",
-                        meta.path.name,
-                        match.tid,
-                        match.count,
-                        match.title,
-                        match.ch_name,
-                        match.ch_id,
-                        match.service_id,
-                        match.start_delta_seconds,
-                        meta.has_caption,
-                        meta.caption_main_body_count,
-                    )
-                else:
-                    logger.info(
-                        "No Syoboi match for %s (SID=%s, svc=%r, start=%s, has_caption=%s)",
-                        meta.path.name,
-                        meta.program_number,
-                        meta.service_name,
-                        meta.start_time,
-                        meta.has_caption,
-                    )
+                rep.on_syoboi_batch(len(pending))
+                resolutions = self.syoboi.resolve_recordings([meta for meta, _ in pending])
+                for (meta, mtime), res in zip(pending, resolutions, strict=True):
+                    if summary is not None:
+                        summary.newly_indexed += 1
+                    if res.error is not None:
+                        rows.append(
+                            self.store.upsert_indexed(
+                                meta, None, mtime=mtime, status="lookup_error", error_message=res.error
+                            )
+                        )
+                        if summary is not None:
+                            summary.lookup_errors += 1
+                        rep.on_index_item("lookup_error", advance=0)
+                        continue
 
-                rows.append(self.store.upsert_indexed(meta, match, mtime=mtime))
+                    match = res.match
+                    if match is not None:
+                        log_detail(
+                            "Matched %s -> TID=%d #%d (%s) ch=%s(ChID=%d, SID=%d) Δt=%.0fs has_caption=%s (%d stmts)",
+                            meta.path.name,
+                            match.tid,
+                            match.count,
+                            match.title,
+                            match.ch_name,
+                            match.ch_id,
+                            match.service_id,
+                            match.start_delta_seconds,
+                            meta.has_caption,
+                            meta.caption_main_body_count,
+                        )
+                        if summary is not None:
+                            summary.matched += 1
+                        rep.on_index_item("matched", advance=0)
+                    else:
+                        log_detail(
+                            "No Syoboi match for %s (SID=%s, svc=%r, start=%s, has_caption=%s)",
+                            meta.path.name,
+                            meta.program_number,
+                            meta.service_name,
+                            meta.start_time,
+                            meta.has_caption,
+                        )
+                        if summary is not None:
+                            summary.unmatched += 1
+                        rep.on_index_item("no_match", advance=0)
+
+                    rows.append(self.store.upsert_indexed(meta, match, mtime=mtime))
+        finally:
+            rep.on_index_end()
 
         return rows
 
@@ -313,10 +349,18 @@ class TsugikiScanner:
         rows = self.index_files([path])
         return rows[0] if rows else None
 
-    def process_ready_pairs(self) -> list[InjectionResult]:
+    def process_ready_pairs(
+        self,
+        *,
+        progress: ProgressReporter | None = None,
+        summary: ScanSummary | None = None,
+    ) -> list[InjectionResult]:
         """Find all matched `(TID, Count)` episodes with captioned+uncaptioned recordings and inject."""
+        rep = progress if progress is not None else NullProgressReporter()
         results: list[InjectionResult] = []
         episodes = self.store.list_pending_episodes()
+
+        work_items: list[tuple[list[RecordingRow], RecordingRow]] = []
         for tid, count in episodes:
             rows = self.store.find_by_episode(tid, count)
             sources = [r for r in rows if r.has_caption and r.path.exists()]
@@ -327,28 +371,47 @@ class TsugikiScanner:
                 and r.status in ("indexed", "failed")
                 and r.retry_count < 3
                 and r.path.exists()
+                and not _is_excluded_channel(r.service_id, r.syoboi_ch_name, r.service_name, self.cfg)
             ]
             if not sources or not targets:
                 continue
 
             sources.sort(key=lambda r: _source_priority_key(r, self.cfg.preferred_source_channels))
             targets.sort(key=lambda r: _channel_priority_key(r, self.cfg.preferred_target_channels))
-
             for target_row in targets:
-                if _is_excluded_channel(
-                    target_row.service_id, target_row.syoboi_ch_name, target_row.service_name, self.cfg
-                ):
-                    continue
+                work_items.append((sources, target_row))
+
+        if not work_items:
+            return results
+
+        rep.on_inject_start(len(work_items))
+        try:
+            for sources, target_row in work_items:
+                label = (
+                    f"{target_row.syoboi_title or target_row.path.name} "
+                    f"#{target_row.episode_count} -> {target_row.syoboi_ch_name or target_row.service_name or '?'}"
+                )
+                rep.on_inject_item_start(label)
                 last_err: str | None = None
+                succeeded = False
                 for source_row in sources:
                     res, err = self._process_pair(source_row, target_row)
                     if res is not None:
                         results.append(res)
                         last_err = None
+                        succeeded = True
                         break
                     last_err = err
                 if last_err is not None:
                     self.store.mark_failed(target_row.path, last_err)
+                if summary is not None:
+                    if succeeded:
+                        summary.injected += 1
+                    else:
+                        summary.failed += 1
+                rep.on_inject_item_done(success=succeeded)
+        finally:
+            rep.on_inject_end()
         return results
 
     def _process_pair(
@@ -435,10 +498,27 @@ class TsugikiScanner:
             )
             return None, str(exc)
 
-    def scan(self, *, ignore_settle: bool = False) -> list[InjectionResult]:
+    def scan(
+        self,
+        *,
+        ignore_settle: bool = False,
+        progress: ProgressReporter | None = None,
+    ) -> list[InjectionResult]:
         """Run one scan pass: index settled new/changed TS files and inject ready pairs."""
+        t0 = time.monotonic()
+        rep = progress if progress is not None else NullProgressReporter()
+        summary = ScanSummary()
+
         self.store.prune_missing_files()
         candidates = self.discover_files()
         settled = self.filter_settled_candidates(candidates, ignore_settle=ignore_settle)
-        self.index_files(settled)
-        return self.process_ready_pairs()
+        summary.discovered = len(candidates)
+        summary.already_indexed = max(0, len(candidates) - len(settled))
+        rep.on_discover(len(candidates), len(settled))
+
+        self.index_files(settled, progress=rep, summary=summary)
+        results = self.process_ready_pairs(progress=rep, summary=summary)
+
+        summary.elapsed_seconds = time.monotonic() - t0
+        self.last_summary = summary
+        return results

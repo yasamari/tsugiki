@@ -17,6 +17,7 @@ from tsugiki import __version__
 from tsugiki.audio_sync import synchronize_ts_audio
 from tsugiki.chapters import find_chapter_file
 from tsugiki.config import TsugikiConfig, load_config
+from tsugiki.progress import RichProgressReporter, render_scan_summary
 from tsugiki.scanner import TsugikiScanner
 from tsugiki.syoboi import SyoboiClient
 from tsugiki.ts import extract_captions, inject_captions, inspect_ts
@@ -259,6 +260,7 @@ def inspect(
 def match(
     paths: Annotated[list[Path], typer.Argument(exists=True, help="Directories or TS files to scan and match.")],
     cache_db: Annotated[Path | None, typer.Option("--cache-db", help="Optional SQLite cache DB for Syoboi API.")] = None,
+    no_progress: Annotated[bool, typer.Option("--no-progress", help="Disable interactive progress bar.")] = False,
 ) -> None:
     """Scan TS files, resolve (TID, Count) via Syoboi Calendar, and display caption pairing candidates."""
     _setup_logging("WARNING")
@@ -282,9 +284,24 @@ def match(
 
     grouped: dict[tuple[int, int], list[tuple[Path, bool, str]]] = {}
 
-    metas = [inspect_ts(f, scan_captions=True, fast_index=True) for f in ts_files]
-    with SyoboiClient(cache_db_path=cache_db) as client:
-        resolutions = client.resolve_recordings(metas)
+    with RichProgressReporter(console, enabled=not no_progress) as reporter:
+        reporter.on_index_start(len(ts_files))
+        metas = []
+        for f in ts_files:
+            reporter.on_inspect_file(f)
+            metas.append(inspect_ts(f, scan_captions=True, fast_index=True))
+            reporter.on_index_item("inspected")
+        reporter.on_syoboi_batch(len(metas))
+        with SyoboiClient(cache_db_path=cache_db) as client:
+            resolutions = client.resolve_recordings(metas)
+        for res in resolutions:
+            if res.error is not None:
+                reporter.on_index_item("lookup_error", advance=0)
+            elif res.match is not None:
+                reporter.on_index_item("matched", advance=0)
+            else:
+                reporter.on_index_item("no_match", advance=0)
+        reporter.on_index_end()
 
     for f, meta, res in zip(ts_files, metas, resolutions, strict=True):
         m = res.match
@@ -330,6 +347,7 @@ def scan(
     state_db: Annotated[Path | None, typer.Option("--state-db", help="SQLite state database path.")] = None,
     settle_seconds: Annotated[int | None, typer.Option("--settle-seconds", help="Seconds to confirm newly modified files stopped growing.")] = None,
     ignore_settle: Annotated[bool, typer.Option("--ignore-settle", help="Process files immediately without waiting for settle_seconds.")] = False,
+    no_progress: Annotated[bool, typer.Option("--no-progress", help="Disable interactive progress bar.")] = False,
     verbose: Annotated[bool, typer.Option("-v", "--verbose", help="Enable debug logging.")] = False,
 ) -> None:
     """Scan recording directories once, index new TS files, and inject captions for matched episodes."""
@@ -354,9 +372,10 @@ def scan(
     if cfg.output_mode == "output-dir" and cfg.output_dir is None:
         raise typer.BadParameter("--output-dir (or output_dir in --config) is required when output_mode is 'output-dir'.")
 
-    with TsugikiScanner(cfg) as scanner:
-        results = scanner.scan(ignore_settle=ignore_settle)
-    console.print(f"[green]Scan complete:[/green] processed {len(results)} file(s).")
+    with TsugikiScanner(cfg) as scanner, RichProgressReporter(console, enabled=not no_progress) as reporter:
+        scanner.scan(ignore_settle=ignore_settle, progress=reporter)
+        summary = scanner.last_summary
+    render_scan_summary(console, summary)
 
 
 def _hex(val: int | None) -> str:

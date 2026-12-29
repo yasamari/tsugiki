@@ -800,6 +800,68 @@ def test_psi_accumulator_parses_packetized_pmt_with_caption() -> None:
     assert meta.caption_es_descriptors == DEFAULT_CAPTION_ES_DESCRIPTORS
 
 
+def test_rich_progress_reporter_tty_and_non_tty_and_summary() -> None:
+    """RichProgressReporter works cleanly in both TTY and non-TTY consoles and renders ScanSummary."""
+    import io
+
+    from rich.console import Console
+
+    from tsugiki.progress import RichProgressReporter, ScanSummary, format_elapsed, render_scan_summary
+
+    assert format_elapsed(12.34) == "12.3s"
+    assert format_elapsed(125.0) == "2m 05s"
+    assert format_elapsed(3665.0) == "1h 01m 05s"
+
+    # Non-TTY console automatically disables live progress
+    buf_non_tty = io.StringIO()
+    c_non_tty = Console(file=buf_non_tty, force_terminal=False)
+    with RichProgressReporter(c_non_tty, enabled=True) as rep:
+        assert rep.is_live is False
+        rep.on_discover(10, 5)
+        rep.on_index_start(5)
+        rep.on_inspect_file(Path("a.ts"))
+        rep.on_index_item("inspected")
+        rep.on_syoboi_batch(1)
+        rep.on_index_item("matched", advance=0)
+        rep.on_index_end()
+
+    # Forced-TTY console drives live progress & counters cleanly
+    buf_tty = io.StringIO()
+    c_tty = Console(file=buf_tty, force_terminal=True, width=100)
+    with RichProgressReporter(c_tty, enabled=True) as rep:
+        assert rep.is_live is True
+        rep.on_discover(3, 2)
+        rep.on_index_start(2)
+        rep.on_inspect_file(Path("a.ts"))
+        rep.on_index_item("inspected")
+        rep.on_inspect_file(Path("b.ts"))
+        rep.on_index_item("excluded")
+        rep.on_syoboi_batch(1)
+        rep.on_index_item("matched", advance=0)
+        rep.on_index_end()
+        rep.on_inject_start(1)
+        rep.on_inject_item_start("作品A #1 -> BS11")
+        rep.on_inject_item_done(success=True)
+        rep.on_inject_end()
+
+    summary = ScanSummary(
+        discovered=100,
+        already_indexed=50,
+        newly_indexed=50,
+        matched=45,
+        unmatched=3,
+        excluded=2,
+        injected=12,
+        failed=1,
+        elapsed_seconds=95.0,
+    )
+    render_scan_summary(c_non_tty, summary)
+    rendered = buf_non_tty.getvalue()
+    assert "Scan Summary" in rendered
+    assert "1m 35s" in rendered
+    assert "12" in rendered
+
+
 def test_vad_alignment_short_part_contradicting_global_prior() -> None:
     """A short part must not be forced onto the global prior when an excluded gap precedes later parts."""
     rng = np.random.default_rng(3)
