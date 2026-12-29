@@ -4,7 +4,7 @@ version = "0.1.0"
 description = "Extract ARIB captions from one MPEG-TS recording, synchronize by audio, and inject into another ARIB TS."
 readme = "README.md"
 license = "MIT"
-license-files = ["LICENSE", "src/tsugiki/data/LICENSE.kotatsu"]
+license-files = ["LICENSE", "src/tsugiki/data/channels.LICENSE"]
 requires-python = ">=3.11"
 dependencies = [
     "ariblib @ git+https://github.com/tsukumijima/ariblib.git",

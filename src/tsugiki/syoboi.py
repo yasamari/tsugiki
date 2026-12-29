@@ -1,6 +1,6 @@
 """Syoboi Calendar (しょぼいカレンダー) API client and ServiceId-based program resolver.
 
-Uses the bundled `channels.json` station table (from SlashNephy/kotatsu, Apache-2.0 License)
+Uses the bundled `channels.json` station table (from SlashNephy/kotatsu, MIT License)
 to map an ARIB MPEG-TS `ServiceId` (`program_number`) directly to a Syoboi Calendar
 `ChID`, then queries `ProgLookup&ChID=<ChID>&Range=<window>` to resolve `(TID, Count)`
 without fragile channel-name or episode-title string heuristics.

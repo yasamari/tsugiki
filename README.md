@@ -12,7 +12,7 @@
   - 通常 TS 同士: 帯域正規化スペクトログラムによる区間探索 + Viterbi セグメンテーション + GCC-PHAT 波形相関により、局間で CM 構成や長さが異なる録画でも本編パートごとに高精度同期
   - ソース側の音声が利用できない場合: ターゲット側の OGM `.chapter.txt` と Silero-VAD (ONNX) による発話区間相関へ自動フォールバックして同期
 - **しょぼいカレンダーによる自動名寄せ**
-  - `ServiceId` 対応表 (`channels.json`, [SlashNephy/kotatsu](https://github.com/SlashNephy/kotatsu) 由来 / Apache-2.0 License) と `cal.syoboi.jp` API を用いて作品 ID (`TID`) と話数 (`Count`) で同一エピソードを自動ペアリング
+  - `ServiceId` 対応表 (`channels.json`, [SlashNephy/kotatsu](https://github.com/SlashNephy/kotatsu) 由来 / MIT License) と `cal.syoboi.jp` API を用いて作品 ID (`TID`) と話数 (`Count`) で同一エピソードを自動ペアリング
 - **Nix Flake & NixOS モジュール**
   - `nix develop` / `nix build` に対応し、`nixosModules.default` で `systemd.paths` (`PathChanged=`) による自動実行を構成可能
 
@@ -96,5 +96,5 @@ uv run pytest
 
 ### サードパーティデータ
 
-- [`src/tsugiki/data/channels.json`](src/tsugiki/data/channels.json): [SlashNephy/kotatsu](https://github.com/SlashNephy/kotatsu) ([Apache License 2.0](src/tsugiki/data/LICENSE.kotatsu))
+- [`src/tsugiki/data/channels.json`](src/tsugiki/data/channels.json): [SlashNephy/kotatsu](https://github.com/SlashNephy/kotatsu) ([MIT License](src/tsugiki/data/channels.LICENSE))
 - `silero_vad.onnx` (Nix flake input `silero-vad-src`): [snakers4/silero-vad](https://github.com/snakers4/silero-vad) (MIT License)
