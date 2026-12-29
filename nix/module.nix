@@ -201,7 +201,7 @@ in
       example = {
         "211" = 128;
       };
-      description = "Additional or override mapping from ARIB ServiceId (as string key) to Syoboi Calendar ChID, supplementing the bundled syoboi_ch.txt table.";
+      description = "Additional or override mapping from ARIB ServiceId (as string key) to Syoboi Calendar ChID, supplementing the bundled channels.json table.";
     };
 
     logLevel = lib.mkOption {
@@ -268,8 +268,10 @@ in
       wantedBy = [ "multi-user.target" ];
       pathConfig = {
         PathChanged = cfg.watchDirs;
-        TriggerLimitIntervalSec = "10s";
-        TriggerLimitBurst = 5;
+        # Disable fatal trigger-limit-hit so bursts from in-place writes or transcoders
+        # never permanently stop directory monitoring; systemd coalesces triggers while
+        # the oneshot tsugiki.service is active.
+        TriggerLimitBurst = 0;
       };
     };
 

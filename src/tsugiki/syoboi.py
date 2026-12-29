@@ -1,6 +1,6 @@
 """Syoboi Calendar (しょぼいカレンダー) API client and ServiceId-based program resolver.
 
-Uses the bundled `syoboi_ch.txt` station table (from rigaya/nicojk_ass, MIT License)
+Uses the bundled `channels.json` station table (from SlashNephy/kotatsu, Apache-2.0 License)
 to map an ARIB MPEG-TS `ServiceId` (`program_number`) directly to a Syoboi Calendar
 `ChID`, then queries `ProgLookup&ChID=<ChID>&Range=<window>` to resolve `(TID, Count)`
 without fragile channel-name or episode-title string heuristics.
@@ -34,7 +34,7 @@ TITLE_CACHE_DAYS = 30
 
 @dataclass(frozen=True, slots=True)
 class SyoboiStation:
-    """Single row from `syoboi_ch.txt`: ServiceId -> Syoboi ChID."""
+    """Single station mapping from `channels.json`: ServiceId -> Syoboi ChID."""
 
     ch_id: int
     service_id: int
@@ -58,34 +58,36 @@ def load_station_table(
     extra_service_ch_ids: dict[int, int] | None = None,
     table_path: Path | None = None,
 ) -> dict[int, SyoboiStation]:
-    """Load `{service_id: SyoboiStation}` from bundled `syoboi_ch.txt` plus optional overrides."""
+    """Load `{service_id: SyoboiStation}` from bundled `channels.json` plus optional overrides."""
     if table_path is not None:
         raw_text = table_path.read_text(encoding="utf-8-sig")
     else:
         raw_text = (
             importlib.resources.files("tsugiki.data")
-            .joinpath("syoboi_ch.txt")
+            .joinpath("channels.json")
             .read_text(encoding="utf-8-sig")
         )
 
+    payload = json.loads(raw_text)
+    channels = payload.get("channels", []) if isinstance(payload, dict) else []
+
     stations: dict[int, SyoboiStation] = {}
-    for line in raw_text.splitlines():
-        stripped = line.strip()
-        if not stripped or stripped.startswith("#"):
+    for entry in channels:
+        if not isinstance(entry, dict):
             continue
-        fields = line.rstrip("\r\n").split("\t")
-        if len(fields) < 3:
+        syobocal_id = entry.get("syobocalId")
+        if syobocal_id is None:
             continue
-        ch_id = int(fields[0])
-        service_id = int(fields[1])
-        name = fields[2].strip()
-        is_ref = fields[3].strip() == "1" if len(fields) >= 4 else True
-        stations[service_id] = SyoboiStation(
-            ch_id=ch_id,
-            service_id=service_id,
-            name=name,
-            is_reference=is_ref,
-        )
+        ch_id = int(syobocal_id)
+        name = str(entry.get("name") or f"ChID:{ch_id}").strip()
+        for raw_sid in entry.get("serviceIds") or []:
+            service_id = int(raw_sid)
+            stations[service_id] = SyoboiStation(
+                ch_id=ch_id,
+                service_id=service_id,
+                name=name,
+                is_reference=True,
+            )
 
     if extra_service_ch_ids:
         for sid, cid in extra_service_ch_ids.items():
@@ -197,11 +199,50 @@ class SyoboiClient:
                 time.sleep(wait)
         raise RuntimeError(f"Syoboi Calendar API failed after retries: {last_err}") from last_err
 
-    def lookup_station(self, service_id: int | None) -> SyoboiStation | None:
-        """Look up a `SyoboiStation` by ARIB `ServiceId` (`program_number`)."""
+    def lookup_station(
+        self,
+        service_id: int | None,
+        *,
+        onid: int | None = None,
+    ) -> SyoboiStation | None:
+        """Look up a `SyoboiStation` by ARIB `ServiceId` (`program_number`) and optional `ONID`.
+
+        Handles BS4K (`ONID=11`) ServiceId collisions with BS2K (`ONID=4`) and falls back
+        from subchannel ServiceIds (e.g. terrestrial `sid & ~0x07`, BS2K `102/152 -> 101/151`).
+        """
         if service_id is None:
             return None
-        return self.stations.get(service_id)
+
+        # BS4K (ONID=11) shares numeric ServiceIds with BS2K (ONID=4):
+        # 101 = NHK BSプレミアム4K (ChID=283), 211/221 = shopping 4K (not BS11/BS12).
+        if onid == 11:
+            if service_id in (101, 102):
+                return SyoboiStation(
+                    ch_id=283,
+                    service_id=service_id,
+                    name="NHK BSプレミアム4K",
+                    is_reference=True,
+                )
+            if service_id in (211, 221):
+                return None
+
+        direct = self.stations.get(service_id)
+        if direct is not None:
+            return direct
+
+        # Terrestrial subchannel fallback (ARIB TR-B14: primary service clears low 3 bits)
+        if onid is not None and 0x7880 <= onid <= 0x7FE8:
+            base_sid = service_id & ~0x07
+            if base_sid != service_id and base_sid in self.stations:
+                return self.stations[base_sid]
+
+        # BS2K subchannel fallback (e.g. 102 -> 101, 152 -> 151)
+        if (onid is None or onid == 4) and 100 <= service_id < 200 and (service_id % 10) in (2, 3):
+            base_sid = (service_id // 10) * 10 + 1
+            if base_sid in self.stations:
+                return self.stations[base_sid]
+
+        return None
 
     def get_title(self, tid: int) -> str | None:
         """Return the work title for `tid` from 30-day cache or `TitleLookup`."""
@@ -331,10 +372,10 @@ class SyoboiClient:
 
     def resolve_recording(self, meta: TSMetadata) -> SyoboiMatch | None:
         """Resolve a TS file to `(TID, Count)` directly via `ServiceId -> ChID -> ProgLookup`."""
-        station = self.lookup_station(meta.program_number)
+        station = self.lookup_station(meta.program_number, onid=meta.original_network_id)
         if station is None:
             logger.warning(
-                "ServiceId %s (%s) is not in syoboi_ch.txt; configure service_ch_ids to map it (%s)",
+                "ServiceId %s (%s) is not in channels.json; configure service_ch_ids to map it (%s)",
                 meta.program_number,
                 meta.service_name,
                 meta.path.name,
@@ -349,9 +390,18 @@ class SyoboiClient:
         progs = self.get_channel_programs(station.ch_id, start_time)
         nearest: SyoboiProgram | None = None
         nearest_diff = float("inf")
+        meta_dur = meta.duration_seconds
         for prog in progs:
             diff = abs((prog.st_time - start_time).total_seconds())
-            if diff <= self.tolerance_seconds and diff < nearest_diff:
+            if diff > self.tolerance_seconds:
+                continue
+            # Guard against matching a 5-min short to an adjacent 30-min show when delayed
+            prog_dur = (prog.ed_time - prog.st_time).total_seconds()
+            if meta_dur is not None and meta_dur > 0 and prog_dur > 0:
+                ratio = prog_dur / meta_dur
+                if ratio < 0.4 or ratio > 2.5:
+                    continue
+            if diff < nearest_diff:
                 nearest_diff = diff
                 nearest = prog
 

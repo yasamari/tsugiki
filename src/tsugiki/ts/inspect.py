@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import json
+import math
 import subprocess
 from pathlib import Path
 
@@ -120,18 +121,20 @@ def _scan_caption_stream(
     ts_path: Path,
     cap_pid: int | None,
     *,
+    pcr_pid: int | None = None,
     used_pids_out: set[int] | None = None,
     meta_for_streams: TSMetadata | None = None,
-) -> tuple[list[CaptionPES], int | None, int | None, int | None]:
+) -> tuple[list[CaptionPES], int | None, int | None, int | None, float | None]:
     """Single sequential pass to reassemble caption PES packets on `cap_pid` and track PCR/PIDs.
 
-    Returns `(captions, first_pcr_raw, first_pcr_unwrapped, last_pcr_unwrapped)`.
+    Returns `(captions, first_pcr_raw, first_pcr_unwrapped, last_pcr_unwrapped, pcr_duration_s)`.
     """
     pcr_unwrapper = PTSUnwrapper()
     pts_unwrapper = PTSUnwrapper()
     first_pcr_raw: int | None = None
     first_pcr_u: int | None = None
     last_pcr_u: int | None = None
+    pcr_accum_ticks = 0
 
     pes_buf = bytearray()
     pes_arrival_pcr: int | None = None
@@ -195,13 +198,18 @@ def _scan_caption_stream(
                     if transport_scrambling_control(pkt) != 0:
                         aud_unreadable += 1
 
-            pcr = extract_pcr_base(pkt)
-            if pcr is not None:
-                u = pcr_unwrapper.unwrap(pcr)
-                if first_pcr_u is None:
-                    first_pcr_raw = pcr
-                    first_pcr_u = u
-                last_pcr_u = u
+            if pcr_pid is None or p == pcr_pid:
+                pcr = extract_pcr_base(pkt)
+                if pcr is not None:
+                    u = pcr_unwrapper.unwrap(pcr)
+                    if first_pcr_u is None:
+                        first_pcr_raw = pcr
+                        first_pcr_u = u
+                    elif last_pcr_u is not None:
+                        step = u - last_pcr_u
+                        if 0 < step <= 10 * PTS_HZ:
+                            pcr_accum_ticks += step
+                    last_pcr_u = u
 
             if cap_pid is None or p != cap_pid or not has_payload(pkt):
                 continue
@@ -238,7 +246,19 @@ def _scan_caption_stream(
         meta_for_streams.audio_available = aud_total > 0 and (aud_unreadable / aud_total) <= 0.5
         meta_for_streams.caption_available = cap_total == 0 or (cap_unreadable / cap_total) <= 0.5
 
-    return captions, first_pcr_raw, first_pcr_u, last_pcr_u
+    pcr_duration_s: float | None = None
+    if first_pcr_u is not None and last_pcr_u is not None:
+        raw_span_s = (last_pcr_u - first_pcr_u) / PTS_HZ
+        accum_s = pcr_accum_ticks / PTS_HZ
+        if 0.0 < raw_span_s < 12 * 3600:
+            if accum_s > 0.0 and abs(raw_span_s - accum_s) > max(30.0, 0.1 * accum_s):
+                pcr_duration_s = accum_s
+            else:
+                pcr_duration_s = raw_span_s
+        elif 0.0 < accum_s < 12 * 3600:
+            pcr_duration_s = accum_s
+
+    return captions, first_pcr_raw, first_pcr_u, last_pcr_u, pcr_duration_s
 
 
 def _apply_caption_stats(
@@ -247,17 +267,27 @@ def _apply_caption_stats(
     first_pcr_raw: int | None,
     first_pcr_u: int | None,
     last_pcr_u: int | None,
+    pcr_duration_s: float | None = None,
 ) -> None:
     """Populate caption presence metrics and preview samples on `meta`."""
     if first_pcr_raw is not None:
         meta.first_pcr = first_pcr_raw
-    if meta.stream_duration is None and first_pcr_u is not None and last_pcr_u is not None:
-        meta.stream_duration = max(0.0, (last_pcr_u - first_pcr_u) / PTS_HZ)
+    if pcr_duration_s is None and first_pcr_u is not None and last_pcr_u is not None:
+        span_s = (last_pcr_u - first_pcr_u) / PTS_HZ
+        if 0.0 < span_s < 12 * 3600:
+            pcr_duration_s = span_s
+    if pcr_duration_s is not None and 0.0 < pcr_duration_s < 12 * 3600:
+        meta.stream_duration = max(meta.stream_duration or 0.0, pcr_duration_s)
 
     base_tick = first_pcr_u if first_pcr_u is not None else (captions[0].pts_unwrapped if captions else 0)
     total_dur = meta.stream_duration or 0.0
-    # Exclude first/last 30s recording padding when file >= 180s to avoid false positives from adjacent shows.
-    margin = 30.0 if total_dur >= 180.0 else 0.0
+    # Exclude recording padding at head/tail without over-trimming 3-5 min shorts.
+    margin = min(30.0, total_dur * 0.10) if total_dur >= 90.0 else 0.0
+    inner_dur = max(1.0, total_dur - 2.0 * margin) if total_dur > 2.0 * margin else max(1.0, total_dur)
+
+    bin_sec = 15.0
+    n_bins = max(1, math.ceil(inner_dur / bin_sec))
+    active_bins: set[int] = set()
 
     mgmt_count = 0
     stmt_count = 0
@@ -272,8 +302,12 @@ def _apply_caption_stats(
             continue
         stmt_count += 1
         rel_sec = (cap.pts_unwrapped - base_tick) / PTS_HZ
-        if margin <= rel_sec <= (total_dur - margin if total_dur > 2 * margin else 1e9):
+        upper_bound = total_dur - margin if total_dur > 2.0 * margin else 1e9
+        if margin <= rel_sec <= upper_bound:
             main_body_count += 1
+            if total_dur > 0.0:
+                bin_idx = min(n_bins - 1, max(0, int((rel_sec - margin) // bin_sec)))
+                active_bins.add(bin_idx)
         if len(samples) < 8 and cap.text:
             samples.append((round(rel_sec, 2), cap.text))
 
@@ -281,8 +315,21 @@ def _apply_caption_stats(
     meta.caption_statement_count = stmt_count
     meta.caption_main_body_count = main_body_count
     meta.caption_samples = samples
-    min_needed = 5 if total_dur >= 180.0 else 3
-    meta.has_caption = main_body_count >= min_needed
+
+    min_count = 5 if total_dur >= 180.0 else 3
+    if total_dur >= 90.0:
+        bin_coverage = len(active_bins) / n_bins
+        stmts_per_min = main_body_count / (inner_dur / 60.0)
+        min_bins = 3 if inner_dur >= 120.0 else 2
+        meta.has_caption = (
+            meta.caption_available
+            and main_body_count >= min_count
+            and len(active_bins) >= min_bins
+            and bin_coverage >= 0.20
+            and (stmts_per_min >= 2.5 or (bin_coverage >= 0.28 and stmts_per_min >= 1.2))
+        )
+    else:
+        meta.has_caption = meta.caption_available and main_body_count >= min_count
 
 
 def _inspect_ts_internal(ts_path: Path, *, scan_captions: bool) -> tuple[TSMetadata, list[CaptionPES]]:
@@ -408,16 +455,42 @@ def _inspect_ts_internal(ts_path: Path, *, scan_captions: bool) -> tuple[TSMetad
                                     raw_pmt, m.elementary_PID
                                 )
 
+    # Match ffprobe start_pts to the selected program's exact audio/video PIDs when available
+    # (prevents picking a 1seg stream in multi-service terrestrial TS).
+    if isinstance(streams, list):
+        matched_aud: int | None = None
+        matched_vid: int | None = None
+        for st in streams:
+            if not isinstance(st, dict):
+                continue
+            start_pts = st.get("start_pts")
+            if not isinstance(start_pts, int):
+                continue
+            sid_raw = st.get("id")
+            st_pid: int | None = None
+            if isinstance(sid_raw, str):
+                with contextlib.suppress(ValueError):
+                    st_pid = int(sid_raw, 0)
+            if meta.audio_pid is not None and st_pid == meta.audio_pid and matched_aud is None:
+                matched_aud = start_pts
+            if meta.video_pid is not None and st_pid == meta.video_pid and matched_vid is None:
+                matched_vid = start_pts
+        if matched_aud is not None:
+            meta.first_audio_pts = matched_aud
+        if matched_vid is not None:
+            meta.first_video_pts = matched_vid
+
     captions: list[CaptionPES] = []
     if scan_captions:
         primary_cap_pid = meta.caption_pids[0] if meta.caption_pids else None
-        captions, first_pcr_raw, first_pcr_u, last_pcr_u = _scan_caption_stream(
+        captions, first_pcr_raw, first_pcr_u, last_pcr_u, pcr_dur_s = _scan_caption_stream(
             ts_path,
             primary_cap_pid,
+            pcr_pid=meta.pcr_pid,
             used_pids_out=meta.used_pids,
             meta_for_streams=meta,
         )
-        _apply_caption_stats(meta, captions, first_pcr_raw, first_pcr_u, last_pcr_u)
+        _apply_caption_stats(meta, captions, first_pcr_raw, first_pcr_u, last_pcr_u, pcr_dur_s)
 
     return meta, captions
 
@@ -447,8 +520,12 @@ def extract_captions(
     if cap_pid is None:
         raise ValueError(f"No ARIB caption PID (component_tag=0x30) found in {ts_path}")
 
-    captions, first_pcr_raw, first_pcr_u, last_pcr_u = _scan_caption_stream(
-        ts_path, cap_pid, used_pids_out=meta.used_pids, meta_for_streams=meta
+    captions, first_pcr_raw, first_pcr_u, last_pcr_u, pcr_dur_s = _scan_caption_stream(
+        ts_path,
+        cap_pid,
+        pcr_pid=meta.pcr_pid,
+        used_pids_out=meta.used_pids,
+        meta_for_streams=meta,
     )
-    _apply_caption_stats(meta, captions, first_pcr_raw, first_pcr_u, last_pcr_u)
+    _apply_caption_stats(meta, captions, first_pcr_raw, first_pcr_u, last_pcr_u, pcr_dur_s)
     return captions, meta

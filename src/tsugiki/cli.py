@@ -127,7 +127,13 @@ def inject(
         )
     else:
         console.print("[bold]Synchronizing audio...[/bold]")
-        sync_res = synchronize_ts_audio(source_ts, target_ts, min_confidence=min_confidence)
+        sync_res = synchronize_ts_audio(
+            source_ts,
+            target_ts,
+            min_confidence=min_confidence,
+            source_meta=src_meta,
+            target_meta=tgt_meta,
+        )
 
     seg_table = Table(title="Matched Audio Segments")
     seg_table.add_column("#", justify="right")

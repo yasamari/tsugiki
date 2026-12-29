@@ -81,6 +81,12 @@ def _channel_priority_key(row: RecordingRow, preferred: list[str]) -> tuple[int,
     return (len(preferred), -row.file_size)
 
 
+def _source_priority_key(row: RecordingRow, preferred: list[str]) -> tuple[int, int, float]:
+    """Lower tuple sorts first: preferred channel -> audio-available first -> larger file."""
+    ch_rank, neg_size = _channel_priority_key(row, preferred)
+    return (ch_rank, 0 if row.audio_available else 1, neg_size)
+
+
 def _is_excluded_channel(
     service_id: int | None,
     ch_name: str | None,
@@ -270,21 +276,29 @@ class TsugikiScanner:
             if not sources or not targets:
                 continue
 
-            sources.sort(key=lambda r: _channel_priority_key(r, self.cfg.preferred_source_channels))
+            sources.sort(key=lambda r: _source_priority_key(r, self.cfg.preferred_source_channels))
             targets.sort(key=lambda r: _channel_priority_key(r, self.cfg.preferred_target_channels))
-            source_row = sources[0]
 
             for target_row in targets:
                 if _is_excluded_channel(
                     target_row.service_id, target_row.syoboi_ch_name, target_row.service_name, self.cfg
                 ):
                     continue
-                res = self._process_pair(source_row, target_row)
-                if res is not None:
-                    results.append(res)
+                last_err: str | None = None
+                for source_row in sources:
+                    res, err = self._process_pair(source_row, target_row)
+                    if res is not None:
+                        results.append(res)
+                        last_err = None
+                        break
+                    last_err = err
+                if last_err is not None:
+                    self.store.mark_failed(target_row.path, last_err)
         return results
 
-    def _process_pair(self, source_row: RecordingRow, target_row: RecordingRow) -> InjectionResult | None:
+    def _process_pair(
+        self, source_row: RecordingRow, target_row: RecordingRow
+    ) -> tuple[InjectionResult | None, str | None]:
         out_path = build_output_path(target_row.path, self.cfg)
         logger.info(
             "Transferring captions for TID=%s #%s (%s): %s -> %s (output: %s)",
@@ -323,6 +337,8 @@ class TsugikiScanner:
                     source_row.path,
                     target_row.path,
                     min_confidence=self.cfg.min_confidence,
+                    source_meta=src_meta,
+                    target_meta=tgt_meta,
                 )
 
             if not sync_res.segments:
@@ -354,7 +370,7 @@ class TsugikiScanner:
                 sync_res.mean_confidence,
                 out_path,
             )
-            return inj
+            return inj, None
         except Exception as exc:
             logger.exception(
                 "Caption injection failed for %s <- %s: %s",
@@ -362,8 +378,7 @@ class TsugikiScanner:
                 source_row.path.name,
                 exc,
             )
-            self.store.mark_failed(target_row.path, str(exc))
-            return None
+            return None, str(exc)
 
     def scan(self, *, ignore_settle: bool = False) -> list[InjectionResult]:
         """Run one scan pass: index settled new/changed TS files and inject ready pairs."""

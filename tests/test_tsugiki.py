@@ -161,7 +161,7 @@ def test_piecewise_audio_sync_with_inserted_cm() -> None:
 
 def test_station_table_and_offline_service_id_matching() -> None:
     stations = load_station_table(extra_service_ch_ids={99999: 123})
-    # Verify bundled syoboi_ch.txt entries
+    # Verify bundled channels.json entries
     assert stations[151].ch_id == 18  # BS朝日
     assert stations[211].ch_id == 128  # BS11イレブン
     assert stations[333].ch_id == 20  # AT-X
@@ -420,6 +420,145 @@ def test_vad_caption_alignment_with_cm_gap() -> None:
     assert len(res.segments) == 2
     assert abs(res.segments[0].offset - 10.0) <= 0.15
     assert abs(res.segments[1].offset - 70.0) <= 0.15
+
+
+def test_vad_alignment_cm_containing_source_rejects_false_global_prior() -> None:
+    """When source ALSO contains mid-episode CMs, VAD sync must align each part independently."""
+    rng = np.random.default_rng(19)
+    fps = ALIGN_FPS
+    src_dur = 700.0
+    # Part 1 in source: [20..200], Source CM: [200..290] (90s), Part 2 in source: [290..620] (330s)
+    caps: list[CaptionPES] = []
+    part1_speech: list[tuple[float, float]] = []
+    part2_speech: list[tuple[float, float]] = []
+
+    def populate(t0: float, t1: float, bucket: list[tuple[float, float]]) -> None:
+        t = t0 + 3.0
+        while t < t1 - 5.0:
+            dur = float(rng.uniform(1.2, 2.6))
+            cap_t = t - 0.5
+            n_chars = max(5, int(round(dur / 0.14)))
+            caps.append(
+                CaptionPES(
+                    pts_unwrapped=int(round(cap_t * PTS_HZ)),
+                    pcr_unwrapped=None,
+                    raw_pes=b"",
+                    data_group_id=1,
+                    is_management=False,
+                    is_clear_only=False,
+                    text="あ" * n_chars,
+                )
+            )
+            bucket.append((t, t + dur))
+            t += dur + float(rng.uniform(1.4, 4.5))
+
+    populate(20.0, 200.0, part1_speech)
+    populate(290.0, 620.0, part2_speech)
+
+    cap_sig = build_caption_activity(caps, src_anchor_pcr=0, src_duration=src_dur, fps=fps)
+
+    def make_vad(src_lo: float, src_hi: float, intervals: list[tuple[float, float]]) -> np.ndarray:
+        n = int(round((src_hi - src_lo) * fps))
+        arr = np.zeros(n, dtype=np.float32)
+        for s0, s1 in intervals:
+            i0 = max(0, int(round((s0 - src_lo) * fps)))
+            i1 = min(n, int(round((s1 - src_lo) * fps)))
+            if i1 > i0:
+                arr[i0:i1] = 0.95
+        return arr
+
+    # Target Part 1: [10..190] (offset = -10s), Target CM: [190..350] (160s), Target Part 2: [350..680] (offset = +60s)
+    part1 = ProgramPart(start=10.0, end=190.0, names=["B"])
+    part2 = ProgramPart(start=350.0, end=680.0, names=["C"])
+    res = align_captions_to_vad_parts(
+        cap_sig,
+        [(part1, make_vad(20.0, 200.0, part1_speech)), (part2, make_vad(290.0, 620.0, part2_speech))],
+        src_duration=src_dur,
+        tgt_duration=700.0,
+        fps=fps,
+    )
+    assert len(res.segments) == 2
+    assert abs(res.segments[0].offset - (-10.0)) <= 0.2
+    assert abs(res.segments[1].offset - 60.0) <= 0.2
+
+
+def test_caption_stats_rejects_cm_only_and_accepts_real_and_short() -> None:
+    """15s-bin coverage rejects clustered mid-roll CM captions while accepting normal & short anime."""
+    from tsugiki.ts.inspect import _apply_caption_stats
+
+    def make_cap(t_sec: float) -> CaptionPES:
+        return CaptionPES(
+            pts_unwrapped=int(round(t_sec * PTS_HZ)),
+            pcr_unwrapped=int(round(t_sec * PTS_HZ)),
+            raw_pes=b"",
+            data_group_id=1,
+            is_management=False,
+            is_clear_only=False,
+            text="テスト字幕",
+        )
+
+    # 1. 30-min recording with 45 CM-only captions clustered into 3 CM breaks -> False
+    cm_caps = (
+        [make_cap(235.0 + i * 2.0) for i in range(15)]
+        + [make_cap(720.0 + i * 2.0) for i in range(15)]
+        + [make_cap(1560.0 + i * 2.0) for i in range(15)]
+    )
+    meta_cm = TSMetadata(path=Path("cm.ts"), file_size=100, packet_size=188, stream_duration=1800.0)
+    _apply_caption_stats(meta_cm, cm_caps, 0, 0, int(1800 * PTS_HZ), pcr_duration_s=1800.0)
+    assert meta_cm.caption_main_body_count == 45
+    assert meta_cm.has_caption is False
+
+    # 2. Write_SubOnly CM-only TS where ffprobe reported 75s, PCR is 1800s -> must use PCR duration and reject
+    meta_subonly_cm = TSMetadata(path=Path("sub_cm.ts"), file_size=100, packet_size=188, stream_duration=75.0)
+    _apply_caption_stats(
+        meta_subonly_cm,
+        [make_cap(40.0 + i * 2.0) for i in range(15)],
+        0,
+        0,
+        int(1800 * PTS_HZ),
+        pcr_duration_s=1800.0,
+    )
+    assert meta_subonly_cm.stream_duration == 1800.0
+    assert meta_subonly_cm.has_caption is False
+
+    # 3. Normal 30-min anime (~300 captions spread across 1400s) -> True
+    anime_caps = [make_cap(60.0 + i * 5.0) for i in range(300)]
+    meta_anime = TSMetadata(path=Path("anime.ts"), file_size=100, packet_size=188, stream_duration=1800.0)
+    _apply_caption_stats(meta_anime, anime_caps, 0, 0, int(1800 * PTS_HZ), pcr_duration_s=1800.0)
+    assert meta_anime.has_caption is True
+
+    # 4. 5-min short anime (~40 captions spread across 240s) -> True
+    short_caps = [make_cap(35.0 + i * 5.5) for i in range(40)]
+    meta_short = TSMetadata(path=Path("short.ts"), file_size=100, packet_size=188, stream_duration=300.0)
+    _apply_caption_stats(meta_short, short_caps, 0, 0, int(300 * PTS_HZ), pcr_duration_s=300.0)
+    assert meta_short.has_caption is True
+
+
+def test_syoboi_bs4k_and_subchannel_lookup() -> None:
+    with SyoboiClient(request_interval_seconds=0.0) as client:
+        # Nationwide GR / BS / CS stations from bundled channels.json
+        assert client.lookup_station(1024) is not None
+        assert client.lookup_station(1024).ch_id == 1  # type: ignore[union-attr]
+        assert client.lookup_station(23608) is not None
+        assert client.lookup_station(23608).ch_id == 19  # type: ignore[union-attr]
+        assert client.lookup_station(333) is not None
+        assert client.lookup_station(333).ch_id == 20  # type: ignore[union-attr]
+
+        # Terrestrial subchannel fallback (e.g. NTV subch 1041 -> 1040, NHK E subch 1033 -> 1032)
+        sub_ntv = client.lookup_station(1041, onid=0x7FE0)
+        assert sub_ntv is not None and sub_ntv.ch_id == 4
+        sub_etv = client.lookup_station(1033, onid=0x7FE0)
+        assert sub_etv is not None and sub_etv.ch_id == 2
+
+        # BS2K subchannel (e.g. BS Asahi 152 -> 151)
+        sub_bsa = client.lookup_station(152, onid=4)
+        assert sub_bsa is not None and sub_bsa.ch_id == 18
+
+        # BS4K (ONID=11) collision guard
+        bs4k_nhk = client.lookup_station(101, onid=11)
+        assert bs4k_nhk is not None and bs4k_nhk.ch_id == 283
+        assert client.lookup_station(211, onid=11) is None  # Shop Channel 4K != BS11
+
 
 
 

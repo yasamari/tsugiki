@@ -18,7 +18,7 @@ from scipy.fft import irfft, next_fast_len, rfft
 from scipy.ndimage import uniform_filter1d
 from scipy.signal import butter, sosfiltfilt
 
-from tsugiki.models import AlignmentSegment, SyncResult
+from tsugiki.models import AlignmentSegment, SyncResult, TSMetadata
 
 logger = logging.getLogger(__name__)
 
@@ -29,42 +29,59 @@ N_FFT = 512
 N_BANDS = 20
 
 
-def extract_mono_audio(ts_path: Path, sample_rate: int = SAMPLE_RATE) -> np.ndarray:
+def extract_mono_audio(
+    ts_path: Path,
+    sample_rate: int = SAMPLE_RATE,
+    *,
+    audio_pid: int | None = None,
+    program_number: int | None = None,
+) -> np.ndarray:
     """Decode primary audio stream of `ts_path` into mono float32 PCM at `sample_rate` Hz.
 
     Uses `aresample=async=1` so minor MPEG-TS packet drops are padded with silence,
     keeping sample index locked to presentation timestamp (PTS).
+    When `audio_pid` or `program_number` is supplied, explicitly selects that full-seg
+    audio stream (preventing 1seg stream mismatches in multi-service terrestrial TS).
     """
-    cmd = [
-        "ffmpeg",
-        "-v",
-        "error",
-        "-nostdin",
-        "-i",
-        str(ts_path),
-        "-vn",
-        "-sn",
-        "-dn",
-        "-map",
-        "0:a:0",
-        "-af",
-        "aresample=async=1",
-        "-ac",
-        "1",
-        "-ar",
-        str(sample_rate),
-        "-f",
-        "f32le",
-        "pipe:1",
-    ]
-    proc = subprocess.run(cmd, capture_output=True, check=False)
-    if proc.returncode != 0 and not proc.stdout:
-        err = proc.stderr.decode("utf-8", errors="replace").strip()
-        raise RuntimeError(f"ffmpeg audio extraction failed for {ts_path}: {err}")
-    audio = np.frombuffer(proc.stdout, dtype=np.float32)
-    if audio.size == 0:
-        raise RuntimeError(f"No audio samples extracted from {ts_path}")
-    return audio.copy()
+    map_candidates: list[str] = []
+    if audio_pid is not None:
+        map_candidates.append(f"0:i:0x{audio_pid:x}")
+    if program_number is not None:
+        map_candidates.append(f"0:p:{program_number}:a:0")
+    map_candidates.append("0:a:0")
+
+    last_err = ""
+    for stream_spec in map_candidates:
+        cmd = [
+            "ffmpeg",
+            "-v",
+            "error",
+            "-nostdin",
+            "-i",
+            str(ts_path),
+            "-vn",
+            "-sn",
+            "-dn",
+            "-map",
+            stream_spec,
+            "-af",
+            "aresample=async=1",
+            "-ac",
+            "1",
+            "-ar",
+            str(sample_rate),
+            "-f",
+            "f32le",
+            "pipe:1",
+        ]
+        proc = subprocess.run(cmd, capture_output=True, check=False)
+        if proc.stdout:
+            audio = np.frombuffer(proc.stdout, dtype=np.float32)
+            if audio.size > 0:
+                return audio.copy()
+        last_err = proc.stderr.decode("utf-8", errors="replace").strip()
+
+    raise RuntimeError(f"ffmpeg audio extraction failed for {ts_path}: {last_err}")
 
 
 def _make_log_filterbank(sample_rate: int, n_fft: int, n_bands: int) -> np.ndarray:
@@ -393,8 +410,12 @@ def _refine_segment_waveform(
     coarse_offset: float,
     coarse_conf: float,
     sample_rate: int = SAMPLE_RATE,
-) -> AlignmentSegment:
-    """Refine a coarse segment offset to sub-millisecond accuracy via GCC-PHAT."""
+) -> tuple[AlignmentSegment, float] | None:
+    """Refine a coarse segment offset to sub-millisecond accuracy via GCC-PHAT.
+
+    Returns `(AlignmentSegment, max_gcc_z)` or `None` if waveform correlation fails
+    to confirm any match inside the segment (eliminating false coarse CM fragments).
+    """
     dur = src_end_sec - src_start_sec
     win_sec = min(16.0, max(4.0, dur * 0.5))
     step_sec = max(8.0, min(25.0, dur / 6.0))
@@ -425,16 +446,34 @@ def _refine_segment_waveform(
             fine_delta, z = res
             measurements.append((center, coarse_offset + fine_delta, z))
 
+    # For short segments (< 16s), retry once across the full segment before discarding
+    if not measurements and dur < 16.0:
+        s0 = max(0, int(round(src_start_sec * sample_rate)))
+        s1 = min(src_bp.size, int(round(src_end_sec * sample_rate)))
+        t0 = max(0, int(round((src_start_sec + coarse_offset) * sample_rate)))
+        t1 = min(tgt_bp.size, int(round((src_end_sec + coarse_offset) * sample_rate)))
+        n_full = min(s1 - s0, t1 - t0)
+        if n_full >= sample_rate:
+            res = _gcc_phat_offset(
+                src_bp[s0 : s0 + n_full],
+                tgt_bp[t0 : t0 + n_full],
+                sample_rate,
+                max_lag_sec=max_lag_sec,
+            )
+            if res is not None and res[1] >= 6.0:
+                measurements.append((0.5 * (src_start_sec + src_end_sec), coarse_offset + res[0], res[1]))
+
     if not measurements:
-        return AlignmentSegment(
-            src_start=src_start_sec,
-            src_end=src_end_sec,
-            offset=coarse_offset,
-            slope=1.0,
-            intercept=coarse_offset,
-            confidence=coarse_conf,
-            jitter_ms=50.0,
+        logger.debug(
+            "Dropping unverified coarse segment src=[%.1f..%.1f] off=%+.2fs conf=%.3f (no GCC-PHAT lock)",
+            src_start_sec,
+            src_end_sec,
+            coarse_offset,
+            coarse_conf,
         )
+        return None
+
+    max_gcc_z = max(m[2] for m in measurements)
 
     offsets = np.array([m[1] for m in measurements], dtype=np.float64)
     times = np.array([m[0] for m in measurements], dtype=np.float64)
@@ -468,24 +507,29 @@ def _refine_segment_waveform(
             final_off = float(a * 0.5 * (src_start_sec + src_end_sec) + b)
             jitter_ms = lin_resid_ms
 
-    return AlignmentSegment(
-        src_start=src_start_sec,
-        src_end=src_end_sec,
-        offset=final_off,
-        slope=slope,
-        intercept=intercept,
-        confidence=coarse_conf,
-        jitter_ms=round(jitter_ms, 2),
+    return (
+        AlignmentSegment(
+            src_start=src_start_sec,
+            src_end=src_end_sec,
+            offset=final_off,
+            slope=slope,
+            intercept=intercept,
+            confidence=coarse_conf,
+            jitter_ms=round(jitter_ms, 2),
+        ),
+        max_gcc_z,
     )
 
 
-def _merge_consistent_segments(segments: list[AlignmentSegment]) -> list[AlignmentSegment]:
+def _merge_consistent_segments(
+    segments: list[tuple[AlignmentSegment, float]],
+) -> list[tuple[AlignmentSegment, float]]:
     """Merge adjacent segments that share virtually identical offsets across a short silence gap."""
     if len(segments) <= 1:
         return segments
-    merged: list[AlignmentSegment] = [segments[0]]
-    for seg in segments[1:]:
-        prev = merged[-1]
+    merged: list[tuple[AlignmentSegment, float]] = [segments[0]]
+    for seg, seg_z in segments[1:]:
+        prev, prev_z = merged[-1]
         gap = seg.src_start - prev.src_end
         off_diff = abs(seg.map_time(seg.src_start) - prev.map_time(seg.src_start))
         # Bridge short gaps (< 12s) if both sides have the exact same offset (within 25ms)
@@ -493,17 +537,20 @@ def _merge_consistent_segments(segments: list[AlignmentSegment]) -> list[Alignme
             total_dur = prev.duration + seg.duration
             w_prev = prev.duration / max(total_dur, 1e-6)
             w_seg = seg.duration / max(total_dur, 1e-6)
-            merged[-1] = AlignmentSegment(
-                src_start=prev.src_start,
-                src_end=seg.src_end,
-                offset=w_prev * prev.offset + w_seg * seg.offset,
-                slope=w_prev * prev.slope + w_seg * seg.slope,
-                intercept=w_prev * prev.intercept + w_seg * seg.intercept,
-                confidence=w_prev * prev.confidence + w_seg * seg.confidence,
-                jitter_ms=max(prev.jitter_ms, seg.jitter_ms),
+            merged[-1] = (
+                AlignmentSegment(
+                    src_start=prev.src_start,
+                    src_end=seg.src_end,
+                    offset=w_prev * prev.offset + w_seg * seg.offset,
+                    slope=w_prev * prev.slope + w_seg * seg.slope,
+                    intercept=w_prev * prev.intercept + w_seg * seg.intercept,
+                    confidence=w_prev * prev.confidence + w_seg * seg.confidence,
+                    jitter_ms=max(prev.jitter_ms, seg.jitter_ms),
+                ),
+                max(prev_z, seg_z),
             )
         else:
-            merged.append(seg)
+            merged.append((seg, seg_z))
     return merged
 
 
@@ -609,9 +656,9 @@ def align_audio_arrays(
     src_bp = _bandpass_speech(src_audio, sample_rate=sample_rate)
     tgt_bp = _bandpass_speech(tgt_audio, sample_rate=sample_rate)
 
-    refined: list[AlignmentSegment] = []
+    refined_with_z: list[tuple[AlignmentSegment, float]] = []
     for f_start, f_end, coarse_off, coarse_conf in coarse_segments:
-        seg = _refine_segment_waveform(
+        res = _refine_segment_waveform(
             src_bp,
             tgt_bp,
             src_start_sec=f_start / FRAME_HZ,
@@ -620,9 +667,31 @@ def align_audio_arrays(
             coarse_conf=coarse_conf,
             sample_rate=sample_rate,
         )
+        if res is not None:
+            refined_with_z.append(res)
+
+    refined_with_z = _merge_consistent_segments(refined_with_z)
+
+    # Filter out isolated short low-confidence fragments (e.g. stray 5s CM jingles)
+    # AFTER merging so legitimate pre-silence dialogue fragments are absorbed first.
+    min_short_conf = max(0.45, min_confidence + 0.20)
+    refined: list[AlignmentSegment] = []
+    for seg, max_z in refined_with_z:
+        if seg.duration < 12.0 and not (
+            seg.confidence >= min_short_conf and max_z >= 10.0 and seg.jitter_ms <= 15.0
+        ):
+            logger.debug(
+                "Dropping isolated short segment src=[%.1f..%.1f] dur=%.1fs conf=%.3f z=%.1f jitter=%.1fms",
+                seg.src_start,
+                seg.src_end,
+                seg.duration,
+                seg.confidence,
+                max_z,
+                seg.jitter_ms,
+            )
+            continue
         refined.append(seg)
 
-    refined = _merge_consistent_segments(refined)
     matched_sec = sum(s.duration for s in refined)
     mean_conf = (
         sum(s.confidence * s.duration for s in refined) / matched_sec if matched_sec > 0 else 0.0
@@ -642,12 +711,24 @@ def synchronize_ts_audio(
     target_path: Path,
     *,
     min_confidence: float = 0.25,
+    source_meta: TSMetadata | None = None,
+    target_meta: TSMetadata | None = None,
 ) -> SyncResult:
     """Extract primary audio from two TS files and compute piecewise audio synchronization."""
     logger.info("Extracting audio from source: %s", source_path.name)
-    src_audio = extract_mono_audio(source_path, sample_rate=SAMPLE_RATE)
+    src_audio = extract_mono_audio(
+        source_path,
+        sample_rate=SAMPLE_RATE,
+        audio_pid=source_meta.audio_pid if source_meta else None,
+        program_number=source_meta.program_number if source_meta else None,
+    )
     logger.info("Extracting audio from target: %s", target_path.name)
-    tgt_audio = extract_mono_audio(target_path, sample_rate=SAMPLE_RATE)
+    tgt_audio = extract_mono_audio(
+        target_path,
+        sample_rate=SAMPLE_RATE,
+        audio_pid=target_meta.audio_pid if target_meta else None,
+        program_number=target_meta.program_number if target_meta else None,
+    )
     return align_audio_arrays(
         src_audio,
         tgt_audio,

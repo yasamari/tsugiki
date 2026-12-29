@@ -330,10 +330,11 @@ def inject_captions(
                     if p in drop_pids:
                         continue
 
-                    pcr = extract_pcr_base(pkt)
-                    if pcr is not None:
-                        last_pcr_u = pcr_unwrapper.unwrap(pcr)
-                        emit_due_captions(out_f, last_pcr_u, last_extra_hdr)
+                    if target_meta.pcr_pid is None or p == target_meta.pcr_pid:
+                        pcr = extract_pcr_base(pkt)
+                        if pcr is not None:
+                            last_pcr_u = pcr_unwrapper.unwrap(pcr)
+                            emit_due_captions(out_f, last_pcr_u, last_extra_hdr)
 
                     if p == pmt_pid and not transport_error_indicator(pkt) and has_payload(pkt):
                         prev, cur = get_payload(pkt)

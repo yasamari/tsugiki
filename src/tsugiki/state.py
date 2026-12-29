@@ -21,6 +21,7 @@ class RecordingRow:
     start_time_iso: str | None
     has_caption: bool
     caption_count: int
+    audio_available: bool
     tid: int | None
     episode_count: int | None
     syoboi_title: str | None
@@ -33,6 +34,9 @@ class RecordingRow:
     error_message: str | None
     retry_count: int
     updated_at: float
+
+
+SCHEMA_VERSION = 2
 
 
 class StateStore:
@@ -67,6 +71,7 @@ class StateStore:
                 start_time_iso TEXT,
                 has_caption INTEGER NOT NULL,
                 caption_count INTEGER NOT NULL,
+                audio_available INTEGER NOT NULL DEFAULT 1,
                 tid INTEGER,
                 episode_count INTEGER,
                 syoboi_title TEXT,
@@ -86,13 +91,28 @@ class StateStore:
                 ON recordings (status);
             """
         )
+        cols = {row[1] for row in self._conn.execute("PRAGMA table_info(recordings)").fetchall()}
+        if "audio_available" not in cols:
+            self._conn.execute(
+                "ALTER TABLE recordings ADD COLUMN audio_available INTEGER NOT NULL DEFAULT 1"
+            )
+
+        cur_ver = int(self._conn.execute("PRAGMA user_version").fetchone()[0])
+        if cur_ver < SCHEMA_VERSION:
+            # Invalidate non-injected rows so improved caption/station detection re-evaluates them
+            # on upgrade without losing completed injection history.
+            if cur_ver > 0 or self._conn.execute("SELECT 1 FROM recordings LIMIT 1").fetchone():
+                self._conn.execute(
+                    "UPDATE recordings SET file_size = -1 WHERE status NOT IN ('injected', 'output')"
+                )
+            self._conn.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
         self._conn.commit()
 
     def get(self, path: Path) -> RecordingRow | None:
         row = self._conn.execute(
             """
             SELECT path, file_size, mtime, service_id, service_name, event_name, start_time_iso,
-                   has_caption, caption_count, tid, episode_count, syoboi_title,
+                   has_caption, caption_count, audio_available, tid, episode_count, syoboi_title,
                    syoboi_ch_id, syoboi_ch_name, start_delta_seconds, status, output_path,
                    source_used, error_message, retry_count, updated_at
             FROM recordings WHERE path = ?
@@ -129,10 +149,10 @@ class StateStore:
             """
             INSERT INTO recordings (
                 path, file_size, mtime, service_id, service_name, event_name, start_time_iso,
-                has_caption, caption_count, tid, episode_count, syoboi_title,
+                has_caption, caption_count, audio_available, tid, episode_count, syoboi_title,
                 syoboi_ch_id, syoboi_ch_name, start_delta_seconds, status, output_path,
                 source_used, error_message, retry_count, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(path) DO UPDATE SET
                 file_size=excluded.file_size,
                 mtime=excluded.mtime,
@@ -142,6 +162,7 @@ class StateStore:
                 start_time_iso=excluded.start_time_iso,
                 has_caption=excluded.has_caption,
                 caption_count=excluded.caption_count,
+                audio_available=excluded.audio_available,
                 tid=excluded.tid,
                 episode_count=excluded.episode_count,
                 syoboi_title=excluded.syoboi_title,
@@ -162,6 +183,7 @@ class StateStore:
                 meta.start_time.isoformat() if meta.start_time else None,
                 1 if meta.has_caption else 0,
                 meta.caption_main_body_count,
+                1 if meta.audio_available else 0,
                 match.tid if match else None,
                 match.count if match else None,
                 match.title if match else None,
@@ -215,12 +237,12 @@ class StateStore:
                 """
                 INSERT INTO recordings (
                     path, file_size, mtime, service_id, service_name, event_name, start_time_iso,
-                    has_caption, caption_count, tid, episode_count, syoboi_title,
+                    has_caption, caption_count, audio_available, tid, episode_count, syoboi_title,
                     syoboi_ch_id, syoboi_ch_name, start_delta_seconds, status, output_path,
                     source_used, error_message, retry_count, updated_at
                 )
                 SELECT ?, ?, ?, service_id, service_name, event_name, start_time_iso,
-                       1, caption_count, tid, episode_count, syoboi_title,
+                       1, caption_count, audio_available, tid, episode_count, syoboi_title,
                        syoboi_ch_id, syoboi_ch_name, start_delta_seconds, 'output', ?, ?,
                        NULL, 0, ?
                 FROM recordings WHERE path = ?
@@ -253,7 +275,7 @@ class StateStore:
         rows = self._conn.execute(
             """
             SELECT path, file_size, mtime, service_id, service_name, event_name, start_time_iso,
-                   has_caption, caption_count, tid, episode_count, syoboi_title,
+                   has_caption, caption_count, audio_available, tid, episode_count, syoboi_title,
                    syoboi_ch_id, syoboi_ch_name, start_delta_seconds, status, output_path,
                    source_used, error_message, retry_count, updated_at
             FROM recordings
@@ -303,16 +325,17 @@ class StateStore:
             start_time_iso=r[6],
             has_caption=bool(r[7]),
             caption_count=int(r[8]),
-            tid=r[9],
-            episode_count=r[10],
-            syoboi_title=r[11],
-            syoboi_ch_id=r[12],
-            syoboi_ch_name=r[13],
-            start_delta_seconds=r[14],
-            status=r[15],
-            output_path=r[16],
-            source_used=r[17],
-            error_message=r[18],
-            retry_count=int(r[19]),
-            updated_at=float(r[20]),
+            audio_available=bool(r[9]),
+            tid=r[10],
+            episode_count=r[11],
+            syoboi_title=r[12],
+            syoboi_ch_id=r[13],
+            syoboi_ch_name=r[14],
+            start_delta_seconds=r[15],
+            status=r[16],
+            output_path=r[17],
+            source_used=r[18],
+            error_message=r[19],
+            retry_count=int(r[20]),
+            updated_at=float(r[21]),
         )

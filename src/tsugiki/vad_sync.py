@@ -22,7 +22,7 @@ from tsugiki.audio_sync import extract_mono_audio
 from tsugiki.chapters import ProgramPart, extract_program_parts, parse_chapter_file
 from tsugiki.models import AlignmentSegment, CaptionPES, SyncResult, TSMetadata
 from tsugiki.ts.inspect import extract_captions, inspect_ts
-from tsugiki.ts.packets import PTS_HZ
+from tsugiki.ts.packets import PTS_HZ, PTSUnwrapper
 
 logger = logging.getLogger(__name__)
 
@@ -120,14 +120,16 @@ def build_caption_activity(
     *,
     caption_lead_sec: float = DEFAULT_CAPTION_LEAD_SEC,
     sec_per_char: float = DEFAULT_SEC_PER_CHAR,
+    tail_pad_sec: float = 45.0,
 ) -> np.ndarray:
     """Build a `[0, 1]` expected-speech activity curve at `fps` Hz from ARIB caption PES packets.
 
     Strips parenthetical speaker/SFX markers (e.g. `（話者名）`, `（水の音）`) so non-speech SFX
     captions do not pollute speech correlation, estimates spoken duration from Japanese character
     count, and shifts by `caption_lead_sec` to account for standard broadcast caption anticipation.
+    Adds `tail_pad_sec` of trailing zeros so short source tail margins never clip correlation lags.
     """
-    n = max(1, int(round(src_duration * fps)) + 1)
+    n = max(1, int(round((src_duration + max(0.0, tail_pad_sec)) * fps)) + 1)
     sig = np.zeros(n, dtype=np.float32)
 
     stmts: list[tuple[float, bool, str]] = []
@@ -162,50 +164,131 @@ def build_caption_activity(
     return uniform_filter1d(sig, size=max(3, int(0.3 * fps))).astype(np.float32)
 
 
+def _compute_ncc_curve(
+    needle: np.ndarray,
+    haystack: np.ndarray,
+) -> np.ndarray | None:
+    """Compute normalized cross-correlation across all valid lags `[0 .. n_hay - n_needle]`."""
+    n_needle = needle.size
+    n_hay = haystack.size
+    if n_needle == 0 or n_hay < n_needle:
+        return None
+    x = (needle - float(np.mean(needle))).astype(np.float64)
+    y = (haystack - float(np.mean(haystack))).astype(np.float64)
+    x_norm = float(np.linalg.norm(x))
+    if x_norm < 1e-6:
+        return None
+
+    fft_len = next_fast_len(n_hay + n_needle)
+    corr_full = np.asarray(irfft(rfft(y, n=fft_len) * np.conj(rfft(x, n=fft_len)), n=fft_len))
+    n_lags = n_hay - n_needle + 1
+    valid = corr_full[:n_lags]
+
+    y_sq_csum = np.concatenate(([0.0], np.cumsum(y * y)))
+    idx = np.arange(n_lags)
+    y_win_norm = np.sqrt(np.maximum(y_sq_csum[idx + n_needle] - y_sq_csum[idx], 1e-12))
+    return valid / (x_norm * y_win_norm)
+
+
+def _robust_bg_stats(
+    ncc_full: np.ndarray,
+    lo: int,
+    hi: int,
+    peak_k: int,
+    *,
+    fps: int = ALIGN_FPS,
+) -> tuple[float, float]:
+    """Estimate background median and MAD excluding +/-5s around `peak_k`.
+
+    When the restricted window `[lo, hi]` is narrow (< 40s), uses the full lag curve
+    so the autocorrelation peak itself cannot inflate the background median/MAD.
+    """
+    min_bg_frames = int(round(40.0 * fps))
+    if (hi - lo + 1) < min_bg_frames and ncc_full.size > (hi - lo + 1):
+        bg_lo, bg_hi = 0, ncc_full.size - 1
+    else:
+        bg_lo, bg_hi = lo, hi
+
+    excl = int(round(5.0 * fps))
+    bg_slice = ncc_full[bg_lo : bg_hi + 1]
+    rel_peak = peak_k - bg_lo
+    mask = np.ones(bg_slice.size, dtype=bool)
+    e0 = max(0, rel_peak - excl)
+    e1 = min(bg_slice.size, rel_peak + excl + 1)
+    mask[e0:e1] = False
+    bg = bg_slice[mask] if np.count_nonzero(mask) >= 10 else bg_slice
+
+    med = float(np.median(bg))
+    mad = float(np.median(np.abs(bg - med))) * 1.4826 + 1e-6
+    return med, mad
+
+
 def _correlate_1d(
     needle: np.ndarray,
     haystack: np.ndarray,
     *,
     min_lag: int = 0,
     max_lag: int | None = None,
+    fps: int = ALIGN_FPS,
 ) -> tuple[int, float, float]:
     """Find best start index `k` in `haystack` maximizing normalized correlation with `needle`.
 
     Returns `(best_k, peak_corr, z_score)`.
     """
-    n_needle = needle.size
-    n_hay = haystack.size
-    if n_needle == 0 or n_hay < n_needle:
-        return 0, 0.0, 0.0
+    ncc_full = _compute_ncc_curve(needle, haystack)
+    if ncc_full is None:
+        return max(0, min_lag), 0.0, 0.0
 
     lo = max(0, min_lag)
-    hi = min(n_hay - n_needle, max_lag if max_lag is not None else (n_hay - n_needle))
+    hi = min(ncc_full.size - 1, max_lag if max_lag is not None else (ncc_full.size - 1))
     if hi < lo:
         return lo, 0.0, 0.0
 
-    x = (needle - float(np.mean(needle))).astype(np.float64)
-    y = (haystack - float(np.mean(haystack))).astype(np.float64)
-    x_norm = float(np.linalg.norm(x))
-    if x_norm < 1e-6:
-        return lo, 0.0, 0.0
-
-    fft_len = next_fast_len(n_hay + n_needle)
-    corr_full = np.asarray(irfft(rfft(y, n=fft_len) * np.conj(rfft(x, n=fft_len)), n=fft_len))
-    valid = corr_full[lo : hi + 1]
-
-    # Local window norm of haystack for true Pearson-like normalization
-    y_sq_csum = np.concatenate(([0.0], np.cumsum(y * y)))
-    idx = np.arange(lo, hi + 1)
-    y_win_norm = np.sqrt(np.maximum(y_sq_csum[idx + n_needle] - y_sq_csum[idx], 1e-12))
-    ncc = valid / (x_norm * y_win_norm)
-
-    rel_best = int(np.argmax(ncc))
+    sub = ncc_full[lo : hi + 1]
+    rel_best = int(np.argmax(sub))
     best_k = lo + rel_best
-    peak = float(ncc[rel_best])
-    med = float(np.median(ncc))
-    mad = float(np.median(np.abs(ncc - med))) * 1.4826 + 1e-6
+    peak = float(sub[rel_best])
+    med, mad = _robust_bg_stats(ncc_full, lo, hi, best_k, fps=fps)
     z = (peak - med) / mad
     return best_k, peak, z
+
+
+def _correlate_1d_top_peaks(
+    needle: np.ndarray,
+    haystack: np.ndarray,
+    *,
+    min_lag: int = 0,
+    max_lag: int | None = None,
+    fps: int = ALIGN_FPS,
+    max_peaks: int = 3,
+    min_sep_sec: float = 15.0,
+) -> list[tuple[int, float, float]]:
+    """Return up to `max_peaks` well-separated local peaks `(k, peak_corr, z_score)`."""
+    ncc_full = _compute_ncc_curve(needle, haystack)
+    if ncc_full is None:
+        return []
+
+    lo = max(0, min_lag)
+    hi = min(ncc_full.size - 1, max_lag if max_lag is not None else (ncc_full.size - 1))
+    if hi < lo:
+        return []
+
+    sub = ncc_full[lo : hi + 1].copy()
+    sep = max(1, int(round(min_sep_sec * fps)))
+    peaks: list[tuple[int, float, float]] = []
+    for _ in range(max_peaks):
+        rel = int(np.argmax(sub))
+        val = float(sub[rel])
+        if val <= -1e8:
+            break
+        k = lo + rel
+        med, mad = _robust_bg_stats(ncc_full, lo, hi, k, fps=fps)
+        z = (val - med) / mad
+        peaks.append((k, val, z))
+        s0 = max(0, rel - sep)
+        s1 = min(sub.size, rel + sep + 1)
+        sub[s0:s1] = -1e9
+    return peaks
 
 
 def align_captions_to_vad_parts(
@@ -219,11 +302,13 @@ def align_captions_to_vad_parts(
 ) -> SyncResult:
     """Align source caption activity against target Silero-VAD program parts.
 
-    Stage 1: Concatenates all non-CM program parts into a single virtual CM-free timeline
-    and performs global FFT correlation (ideal for CM-free sources such as AT-X).
-    Stage 2: Refines each dialogue-bearing part locally within `+/- local_refine_sec`
-    (or falls back to monotonic per-part global search if Stage 1 peak is weak, e.g.
-    when the source channel also contains mid-episode CMs).
+    Handles both CM-free sources (e.g. AT-X) and CM-containing sources (e.g. terrestrial):
+    1. Computes independent top-k correlation peaks for every speech-bearing part.
+    2. Checks Stage-1 global CM-free alignment (`virtual_vad`) and accepts it ONLY when
+       every major speech part independently agrees within `+/-3.5s` of the CM-free prior.
+    3. For CM-containing sources, selects the globally optimal strictly monotonic chain of
+       independent part matches via DP (maximizing `duration * peak_corr`), then performs
+       bracketed re-search for any skipped/low-speech parts between confirmed anchors.
     """
     if not part_vads or cap_sig.size == 0:
         return SyncResult(
@@ -235,15 +320,28 @@ def align_captions_to_vad_parts(
             source_anchor="pcr",
         )
 
-    # Smooth VAD curves slightly (0.3s) to match broadcast caption cadence
     smooth_win = max(3, int(0.3 * fps))
     smoothed_parts: list[tuple[ProgramPart, np.ndarray]] = [
         (part, uniform_filter1d(vad, size=smooth_win).astype(np.float32)) for part, vad in part_vads
     ]
+    n_parts = len(smoothed_parts)
+    speech_ratios = [
+        float(np.mean(vad > 0.35)) if vad.size > 0 else 0.0 for _, vad in smoothed_parts
+    ]
 
-    # Stage 1: Global alignment on virtual CM-free timeline
+    cum_u: list[int] = []
+    acc = 0
+    for _, vad in smoothed_parts:
+        cum_u.append(acc)
+        acc += vad.size
+
+    indep_peaks: dict[int, list[tuple[int, float, float]]] = {}
+    for idx, (part, vad) in enumerate(smoothed_parts):
+        if part.duration >= 20.0 and speech_ratios[idx] >= 0.08:
+            indep_peaks[idx] = _correlate_1d_top_peaks(vad, cap_sig, fps=fps, max_peaks=3)
+
     virtual_vad = np.concatenate([v for _, v in smoothed_parts])
-    global_k, global_peak, global_z = _correlate_1d(virtual_vad, cap_sig)
+    global_k, global_peak, global_z = _correlate_1d(virtual_vad, cap_sig, fps=fps)
     logger.debug(
         "VAD Stage 1 global CM-free correlation: src_start=%.2fs, corr=%.3f, z=%.2f",
         global_k / fps,
@@ -251,54 +349,116 @@ def align_captions_to_vad_parts(
         global_z,
     )
 
-    # Compute initial per-part source start positions from Stage 1
+    major_indices = [
+        i
+        for i, (part, _) in enumerate(smoothed_parts)
+        if part.duration >= 45.0 and speech_ratios[i] >= 0.10
+    ]
     use_global_prior = global_z >= 4.0 and global_peak >= 0.15
-    cumulative_u = 0
-    segments: list[AlignmentSegment] = []
+    if use_global_prior and major_indices:
+        tol_frames = int(round(3.5 * fps))
+        for idx in major_indices:
+            expected_k = global_k + cum_u[idx]
+            peaks = indep_peaks.get(idx, [])
+            agrees = any(
+                abs(k - expected_k) <= tol_frames and z >= 3.0 and corr >= 0.15
+                for k, corr, z in peaks
+            )
+            if not agrees:
+                logger.debug(
+                    "VAD Stage 1 CM-free prior rejected: part %d (%s) independent=%s vs expected=%.2fs",
+                    idx,
+                    smoothed_parts[idx][0].label,
+                    [(round(k / fps, 1), round(c, 3), round(z, 1)) for k, c, z in peaks[:2]],
+                    expected_k / fps,
+                )
+                use_global_prior = False
+                break
 
-    prev_src_end = 0.0
-    for part, vad in smoothed_parts:
-        part_frames = vad.size
-        speech_ratio = float(np.mean(vad > 0.35)) if part_frames > 0 else 0.0
+    chosen_by_idx: dict[int, tuple[int, float]] = {}
 
-        if use_global_prior:
-            expected_src_k = global_k + cumulative_u
-            cumulative_u += part_frames
-            # Only locally refine parts that actually have substantial speech (e.g. A-part, B-part);
-            # pure music/OP parts inherit the global CM-free alignment directly.
-            if speech_ratio >= 0.12 and part.duration >= 60.0:
+    if use_global_prior:
+        prev_src_end = 0.0
+        for idx, (part, vad) in enumerate(smoothed_parts):
+            expected_src_k = global_k + cum_u[idx]
+            if speech_ratios[idx] >= 0.12 and part.duration >= 60.0:
                 margin = int(round(local_refine_sec * fps))
                 loc_k, loc_peak, loc_z = _correlate_1d(
                     vad,
                     cap_sig,
                     min_lag=max(int(round(prev_src_end * fps)), expected_src_k - margin),
                     max_lag=expected_src_k + margin,
+                    fps=fps,
                 )
-                # Accept local refinement if strong; if within 0.35s of global CM-free prior,
-                # keep global lock when global peak is strong, or blend smoothly.
                 if loc_z >= 3.5 and loc_peak >= 0.15:
-                    chosen_k = loc_k
-                    conf = loc_peak
+                    chosen_k, conf = loc_k, loc_peak
                 else:
-                    chosen_k = expected_src_k
-                    conf = max(global_peak, loc_peak)
+                    chosen_k, conf = expected_src_k, max(global_peak, loc_peak)
             else:
-                chosen_k = expected_src_k
-                conf = global_peak
-        else:
-            # Fallback for sources that ALSO contain mid-episode CMs: monotonic per-part search
-            if speech_ratio < 0.08 or part.duration < 45.0:
-                continue
-            loc_k, loc_peak, loc_z = _correlate_1d(
-                vad,
-                cap_sig,
-                min_lag=int(round(prev_src_end * fps)),
-            )
-            if loc_z < 3.5 or loc_peak < 0.15:
-                continue
-            chosen_k = loc_k
-            conf = loc_peak
+                chosen_k, conf = expected_src_k, global_peak
+            chosen_by_idx[idx] = (chosen_k, conf)
+            prev_src_end = max(prev_src_end, chosen_k / fps + part.duration - 1.0)
+    else:
+        nodes: list[tuple[int, int, float, float]] = []
+        for idx, peaks in indep_peaks.items():
+            part = smoothed_parts[idx][0]
+            for k, corr, z in peaks:
+                if z >= 3.5 and corr >= 0.15:
+                    nodes.append((idx, k, corr, part.duration * corr))
+        nodes.sort(key=lambda x: (x[0], x[1]))
 
+        if nodes:
+            m = len(nodes)
+            dp = [node[3] for node in nodes]
+            prev = [-1] * m
+            tol_frames = int(round(1.0 * fps))
+            for i in range(m):
+                pi, ki, _, wi = nodes[i]
+                for j in range(i):
+                    pj, kj, _, _ = nodes[j]
+                    if pj >= pi:
+                        continue
+                    end_j = kj + smoothed_parts[pj][1].size
+                    if end_j <= ki + tol_frames:
+                        cand = dp[j] + wi
+                        if cand > dp[i]:
+                            dp[i] = cand
+                            prev[i] = j
+            best_i = max(range(m), key=lambda i: dp[i])
+            cur = best_i
+            while cur != -1:
+                p_idx, k_val, corr_val, _ = nodes[cur]
+                chosen_by_idx[p_idx] = (k_val, corr_val)
+                cur = prev[cur]
+
+        for idx in range(n_parts):
+            if idx in chosen_by_idx:
+                continue
+            part, vad = smoothed_parts[idx]
+            if part.duration < 15.0:
+                continue
+            prev_anchors = [j for j in chosen_by_idx if j < idx]
+            next_anchors = [j for j in chosen_by_idx if j > idx]
+            lo_k = 0
+            if prev_anchors:
+                pj = max(prev_anchors)
+                lo_k = max(0, chosen_by_idx[pj][0] + smoothed_parts[pj][1].size - int(round(1.0 * fps)))
+            hi_k = cap_sig.size - vad.size
+            if next_anchors:
+                nj = min(next_anchors)
+                hi_k = min(hi_k, chosen_by_idx[nj][0] - vad.size + int(round(1.0 * fps)))
+            if hi_k < lo_k:
+                continue
+            loc_k, loc_peak, loc_z = _correlate_1d(vad, cap_sig, min_lag=lo_k, max_lag=hi_k, fps=fps)
+            min_z = 3.0 if speech_ratios[idx] >= 0.08 else 3.5
+            min_corr = 0.15 if speech_ratios[idx] >= 0.08 else 0.20
+            if loc_z >= min_z and loc_peak >= min_corr:
+                chosen_by_idx[idx] = (loc_k, loc_peak)
+
+    segments: list[AlignmentSegment] = []
+    for idx in sorted(chosen_by_idx):
+        part, _ = smoothed_parts[idx]
+        chosen_k, conf = chosen_by_idx[idx]
         src_start = chosen_k / fps
         src_end = src_start + part.duration
         offset = part.start - src_start
@@ -313,7 +473,6 @@ def align_captions_to_vad_parts(
                 jitter_ms=0.0,
             )
         )
-        prev_src_end = max(prev_src_end, src_end - 1.0)
 
     matched_sec = sum(s.duration for s in segments)
     mean_conf = (
@@ -353,9 +512,11 @@ def synchronize_with_chapters_vad(
         raise ValueError(f"Could not determine first_audio_pts in target TS: {target_path}")
 
     # Convert OGM chapter timestamps (video-relative) into target audio-relative seconds
+    # using 33-bit wrap-safe PTS arithmetic.
     vid_to_aud_sec = 0.0
     if target_meta.first_video_pts is not None:
-        vid_to_aud_sec = (target_meta.first_video_pts - target_meta.first_audio_pts) / PTS_HZ
+        vid_pts_near = PTSUnwrapper().map_near(target_meta.first_video_pts, target_meta.first_audio_pts)
+        vid_to_aud_sec = (vid_pts_near - target_meta.first_audio_pts) / PTS_HZ
 
     chapters = parse_chapter_file(chapter_path, total_duration=target_meta.stream_duration)
     raw_parts = extract_program_parts(chapters)
@@ -376,7 +537,12 @@ def synchronize_with_chapters_vad(
         len(audio_parts),
         chapter_path.name,
     )
-    tgt_audio_16k = extract_mono_audio(target_path, sample_rate=VAD_SAMPLE_RATE)
+    tgt_audio_16k = extract_mono_audio(
+        target_path,
+        sample_rate=VAD_SAMPLE_RATE,
+        audio_pid=target_meta.audio_pid,
+        program_number=target_meta.program_number,
+    )
     tgt_duration = float(tgt_audio_16k.size) / VAD_SAMPLE_RATE
 
     model_path = resolve_vad_model_path(vad_model_path)
