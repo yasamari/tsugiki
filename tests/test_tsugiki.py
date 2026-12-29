@@ -16,7 +16,7 @@ from tsugiki.config import TsugikiConfig, load_config
 from tsugiki.models import CaptionPES, SyoboiMatch, TSMetadata
 from tsugiki.scanner import TsugikiScanner, build_output_path
 from tsugiki.state import StateStore
-from tsugiki.syoboi import SyoboiClient, SyoboiProgram, load_station_table
+from tsugiki.syoboi import SyoboiClient, _plan_fetch_windows, load_station_table
 from tsugiki.ts.caption import build_clear_caption_pes, build_management_caption_pes
 from tsugiki.ts.inject import verify_injected_ts
 from tsugiki.ts.packets import (
@@ -168,20 +168,45 @@ def test_station_table_and_offline_service_id_matching() -> None:
     assert stations[23608].ch_id == 19  # TOKYO MX
     assert stations[99999].ch_id == 123  # user override
 
+    import xml.etree.ElementTree as ET
+
+    prog_xml = ET.fromstring(
+        """
+        <ProgLookupResponse>
+          <Result><Code>200</Code></Result>
+          <ProgItems>
+            <ProgItem>
+              <PID>100001</PID>
+              <TID>1234</TID>
+              <ChID>18</ChID>
+              <StTime>2026-01-10 23:00:00</StTime>
+              <EdTime>2026-01-10 23:30:00</EdTime>
+              <Count>1</Count>
+              <SubTitle></SubTitle>
+              <STSubTitle>第1話 サブタイトル</STSubTitle>
+              <Deleted>0</Deleted>
+            </ProgItem>
+          </ProgItems>
+        </ProgLookupResponse>
+        """
+    )
+    title_xml = ET.fromstring(
+        """
+        <TitleLookupResponse>
+          <Result><Code>200</Code></Result>
+          <TitleItems>
+            <TitleItem>
+              <TID>1234</TID>
+              <Title>サンプルアニメ</Title>
+              <ShortTitle></ShortTitle>
+            </TitleItem>
+          </TitleItems>
+        </TitleLookupResponse>
+        """
+    )
+
     with SyoboiClient(request_interval_seconds=0.0) as client:
-        client.get_channel_programs = lambda ch_id, center, window_minutes=30: [  # type: ignore[method-assign]
-            SyoboiProgram(
-                pid=100001,
-                tid=1234,
-                ch_id=18,
-                st_time=datetime(2026, 1, 10, 23, 0, 0),
-                ed_time=datetime(2026, 1, 10, 23, 30, 0),
-                count=1,
-                subtitle="",
-                st_subtitle="第1話 サブタイトル",
-            )
-        ]
-        client.get_title = lambda tid: "サンプルアニメ"  # type: ignore[method-assign]
+        client._request_xml = lambda params: prog_xml if params["Command"] == "ProgLookup" else title_xml  # type: ignore[method-assign]
 
         # Notice: no event_name/title parsing needed at all — resolved purely by ServiceId + start_time!
         meta = TSMetadata(
@@ -191,13 +216,16 @@ def test_station_table_and_offline_service_id_matching() -> None:
             program_number=151,
             start_time=datetime(2026, 1, 10, 23, 0, 0),
         )
-        m = client.resolve_recording(meta)
+        res = client.resolve_recording(meta)
+        assert res.error is None
+        m = res.match
         assert m is not None
         assert m.tid == 1234
         assert m.count == 1
         assert m.ch_id == 18
         assert m.service_id == 151
         assert m.ch_name == "BS朝日"
+        assert m.title == "サンプルアニメ"
         assert m.start_delta_seconds == 0.0
 
         # Unknown ServiceId returns None cleanly
@@ -208,7 +236,151 @@ def test_station_table_and_offline_service_id_matching() -> None:
             program_number=55555,
             start_time=datetime(2026, 1, 10, 23, 0, 0),
         )
-        assert client.resolve_recording(unknown_meta) is None
+        unknown_res = client.resolve_recording(unknown_meta)
+        assert unknown_res.match is None
+        assert unknown_res.error is None
+
+
+def test_syoboi_batch_prefetch_and_cache_reuse() -> None:
+    """Multiple channels and dates collapse into one ProgLookup + one TitleLookup and hit cache thereafter."""
+    import xml.etree.ElementTree as ET
+
+    calls: list[dict[str, str]] = []
+
+    def fake_request(params: dict[str, str]) -> ET.Element:
+        calls.append(dict(params))
+        if params["Command"] == "ProgLookup":
+            return ET.fromstring(
+                """
+                <ProgLookupResponse>
+                  <Result><Code>200</Code></Result>
+                  <ProgItems>
+                    <ProgItem>
+                      <PID>1</PID><TID>1001</TID><ChID>18</ChID>
+                      <StTime>2026-04-01 23:00:00</StTime><EdTime>2026-04-01 23:30:00</EdTime>
+                      <Count>1</Count><SubTitle></SubTitle><STSubTitle>ep1</STSubTitle><Deleted>0</Deleted>
+                    </ProgItem>
+                    <ProgItem>
+                      <PID>2</PID><TID>1001</TID><ChID>20</ChID>
+                      <StTime>2026-04-03 21:00:00</StTime><EdTime>2026-04-03 21:30:00</EdTime>
+                      <Count>1</Count><SubTitle></SubTitle><STSubTitle>ep1</STSubTitle><Deleted>0</Deleted>
+                    </ProgItem>
+                    <ProgItem>
+                      <PID>3</PID><TID>1002</TID><ChID>128</ChID>
+                      <StTime>2026-04-08 24:00:00</StTime><EdTime>2026-04-08 24:30:00</EdTime>
+                      <Count>2</Count><SubTitle></SubTitle><STSubTitle>ep2</STSubTitle><Deleted>0</Deleted>
+                    </ProgItem>
+                    <ProgItem>
+                      <PID>4</PID><TID>1002</TID><ChID>128</ChID>
+                      <StTime>2026-04-09 00:00:00</StTime><EdTime>2026-04-09 00:30:00</EdTime>
+                      <Count>2</Count><SubTitle></SubTitle><STSubTitle>ep2</STSubTitle><Deleted>0</Deleted>
+                    </ProgItem>
+                  </ProgItems>
+                </ProgLookupResponse>
+                """
+            )
+        assert params["Command"] == "TitleLookup"
+        return ET.fromstring(
+            """
+            <TitleLookupResponse>
+              <Result><Code>200</Code></Result>
+              <TitleItems>
+                <TitleItem><TID>1001</TID><Title>作品A</Title><ShortTitle></ShortTitle></TitleItem>
+                <TitleItem><TID>1002</TID><Title>作品B</Title><ShortTitle></ShortTitle></TitleItem>
+              </TitleItems>
+            </TitleLookupResponse>
+            """
+        )
+
+    metas = [
+        TSMetadata(path=Path("a_bsa.ts"), file_size=1000, packet_size=188, program_number=151, start_time=datetime(2026, 4, 1, 23, 0, 0)),
+        TSMetadata(path=Path("a_atx.ts"), file_size=1000, packet_size=188, program_number=333, start_time=datetime(2026, 4, 3, 21, 0, 0)),
+        TSMetadata(path=Path("b_bs11.ts"), file_size=1000, packet_size=188, program_number=211, start_time=datetime(2026, 4, 9, 0, 0, 0)),
+    ]
+
+    with SyoboiClient(request_interval_seconds=0.0) as client:
+        client._request_xml = fake_request  # type: ignore[method-assign]
+        resolutions = client.resolve_recordings(metas)
+
+        assert len(resolutions) == 3
+        assert [r.match.tid for r in resolutions if r.match] == [1001, 1001, 1002]
+        assert [r.match.title for r in resolutions if r.match] == ["作品A", "作品A", "作品B"]
+
+        # Exactly 1 ProgLookup (all 3 ChIDs) + 1 TitleLookup (both TIDs)
+        assert len(calls) == 2
+        assert calls[0]["Command"] == "ProgLookup"
+        assert calls[0]["ChID"] == "18,20,128"
+        assert calls[1]["Command"] == "TitleLookup"
+        assert calls[1]["TID"] == "1001,1002"
+
+        # Subsequent single lookup inside the already-fetched range must make 0 API calls
+        again = client.resolve_recording(metas[1])
+        assert again.match is not None and again.match.tid == 1001
+        assert len(calls) == 2
+
+
+def test_syoboi_window_clustering_split_and_partial_error(monkeypatch) -> None:
+    """Distant dates split into separate windows; 5000-item cap splits window; one window error isolates cleanly."""
+    import xml.etree.ElementTree as ET
+
+    import tsugiki.syoboi as syoboi_mod
+
+    # 1. Clustering: two distant groups -> two windows
+    windows = _plan_fetch_windows(
+        [
+            (18, datetime(2026, 1, 5, 22, 0, 0)),
+            (20, datetime(2026, 1, 10, 22, 0, 0)),
+            (128, datetime(2026, 4, 1, 22, 0, 0)),
+        ]
+    )
+    assert len(windows) == 2
+    assert windows[0][0] == [18, 20]
+    assert windows[1][0] == [128]
+
+    # 2. Split on threshold + partial window error isolation
+    monkeypatch.setattr(syoboi_mod, "PROGLOOKUP_SPLIT_THRESHOLD", 2)
+    prog_ranges: list[str] = []
+
+    def fake_request(params: dict[str, str]) -> ET.Element:
+        if params["Command"] == "TitleLookup":
+            return ET.fromstring(
+                "<TitleLookupResponse><Result><Code>200</Code></Result>"
+                "<TitleItems><TitleItem><TID>55</TID><Title>分割テスト</Title><ShortTitle/></TitleItem></TitleItems>"
+                "</TitleLookupResponse>"
+            )
+        rng = params["Range"]
+        prog_ranges.append(rng)
+        if "202604" in rng:
+            raise RuntimeError("simulated outage")
+        # First (wide) call returns 2 items -> triggers split; sub-windows return 1 item each
+        if rng == "20260104_230000-20260111_010000":
+            return ET.fromstring(
+                "<ProgLookupResponse><Result><Code>200</Code></Result><ProgItems>"
+                "<ProgItem><PID>10</PID><TID>55</TID><ChID>18</ChID><StTime>2026-01-05 22:00:00</StTime><EdTime>2026-01-05 22:30:00</EdTime><Count>1</Count><Deleted>0</Deleted></ProgItem>"
+                "<ProgItem><PID>11</PID><TID>55</TID><ChID>18</ChID><StTime>2026-01-10 22:00:00</StTime><EdTime>2026-01-10 22:30:00</EdTime><Count>2</Count><Deleted>0</Deleted></ProgItem>"
+                "</ProgItems></ProgLookupResponse>"
+            )
+        return ET.fromstring(
+            "<ProgLookupResponse><Result><Code>200</Code></Result><ProgItems>"
+            "<ProgItem><PID>10</PID><TID>55</TID><ChID>18</ChID><StTime>2026-01-05 22:00:00</StTime><EdTime>2026-01-05 22:30:00</EdTime><Count>1</Count><Deleted>0</Deleted></ProgItem>"
+            "</ProgItems></ProgLookupResponse>"
+        )
+
+    metas = [
+        TSMetadata(path=Path("jan1.ts"), file_size=1000, packet_size=188, program_number=151, start_time=datetime(2026, 1, 5, 22, 0, 0)),
+        TSMetadata(path=Path("jan2.ts"), file_size=1000, packet_size=188, program_number=151, start_time=datetime(2026, 1, 10, 22, 0, 0)),
+        TSMetadata(path=Path("apr1.ts"), file_size=1000, packet_size=188, program_number=211, start_time=datetime(2026, 4, 1, 22, 0, 0)),
+    ]
+
+    with SyoboiClient(request_interval_seconds=0.0) as client:
+        client._request_xml = fake_request  # type: ignore[method-assign]
+        res = client.resolve_recordings(metas)
+
+        # Wide January window split into 2 sub-windows + 1 failed April window
+        assert len(prog_ranges) == 4
+        assert res[0].match is not None and res[0].match.tid == 55 and res[0].match.title == "分割テスト"
+        assert res[1].error is None  # no error on Jan window
+        assert res[2].match is None and res[2].error == "simulated outage"
 
 
 def test_config_and_output_path(tmp_path: Path) -> None:
@@ -588,6 +760,44 @@ def test_scan_caption_stream_keeps_complete_pes_before_packet_loss(tmp_path: Pat
     captions, *_ = _scan_caption_stream(path, pid)
     assert [c.pts_unwrapped // 90000 for c in captions] == [10, 11, 13, 15]
     assert [c.is_management for c in captions] == [True, False, False, True]
+
+
+def test_psi_accumulator_parses_packetized_pmt_with_caption() -> None:
+    """_PsiAccumulator + _parse_pmt_section_into_meta must recover video/audio/caption PIDs from packetized PMT."""
+    from tsugiki.ts.inspect import _PsiAccumulator, _parse_pmt_section_into_meta
+
+    body = bytearray(
+        bytes.fromhex(
+            "02b0000097c10000e111f000"
+            "24e140f000"
+            "0fe141f000"
+        )
+    )
+    sec_len = len(body) - 3 + 4
+    body[1] = (body[1] & 0xF0) | ((sec_len >> 8) & 0x0F)
+    body[2] = sec_len & 0xFF
+    orig_pmt = bytes(body) + mpeg2_crc32(body).to_bytes(4, "big")
+    pmt_with_cap = rewrite_pmt_section(
+        orig_pmt,
+        caption_pid=0x0145,
+        caption_es_descriptors=DEFAULT_CAPTION_ES_DESCRIPTORS,
+        existing_caption_pids=set(),
+    )
+    pkts, _ = packetize_psi_section(pmt_with_cap, 0x0101, 0)
+
+    acc = _PsiAccumulator()
+    sec = None
+    for pkt in pkts:
+        sec = acc.feed(pkt)
+    assert sec == pmt_with_cap
+
+    meta = TSMetadata(path=Path("dummy.ts"), file_size=188, packet_size=188, program_number=151, pmt_pid=0x0101)
+    assert _parse_pmt_section_into_meta(sec, meta, set()) is True
+    assert meta.pcr_pid == 0x0111
+    assert meta.video_pid == 0x0140
+    assert meta.audio_pid == 0x0141
+    assert meta.caption_pids == [0x0145]
+    assert meta.caption_es_descriptors == DEFAULT_CAPTION_ES_DESCRIPTORS
 
 
 def test_vad_alignment_short_part_contradicting_global_prior() -> None:

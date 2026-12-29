@@ -234,13 +234,16 @@ def inspect(
 
     if syoboi:
         with SyoboiClient(cache_db_path=cache_db) as client:
-            match = client.resolve_recording(meta)
-        if match:
+            res = client.resolve_recording(meta)
+        if res.match:
+            match = res.match
             table.add_row(
                 "Syoboi Match",
                 f"TID={match.tid} Count={match.count} | {match.title} 「{match.subtitle}」 "
                 f"(ch={match.ch_name}, ChID={match.ch_id}, SID={match.service_id}, Δt={match.start_delta_seconds:.0f}s)",
             )
+        elif res.error:
+            table.add_row("Syoboi Match", f"[red]Lookup error: {res.error}[/red]")
         else:
             table.add_row("Syoboi Match", "[red]Not matched[/red]")
 
@@ -279,24 +282,28 @@ def match(
 
     grouped: dict[tuple[int, int], list[tuple[Path, bool, str]]] = {}
 
+    metas = [inspect_ts(f, scan_captions=True, fast_index=True) for f in ts_files]
     with SyoboiClient(cache_db_path=cache_db) as client:
-        for f in ts_files:
-            meta = inspect_ts(f, scan_captions=True)
-            m = client.resolve_recording(meta)
-            cap_label = f"[green]YES ({meta.caption_main_body_count})[/green]" if meta.has_caption else "[yellow]NO[/yellow]"
-            if m:
-                table.add_row(
-                    f.name,
-                    f"{m.ch_name} (SID:{m.service_id})",
-                    cap_label,
-                    str(m.tid),
-                    str(m.count),
-                    m.title,
-                    f"{m.start_delta_seconds:.0f}s",
-                )
-                grouped.setdefault((m.tid, m.count), []).append((f, meta.has_caption, m.title))
-            else:
-                table.add_row(f.name, meta.service_name or "-", cap_label, "-", "-", "[dim]unmatched[/dim]", "-")
+        resolutions = client.resolve_recordings(metas)
+
+    for f, meta, res in zip(ts_files, metas, resolutions, strict=True):
+        m = res.match
+        cap_label = f"[green]YES ({meta.caption_main_body_count})[/green]" if meta.has_caption else "[yellow]NO[/yellow]"
+        if m:
+            table.add_row(
+                f.name,
+                f"{m.ch_name} (SID:{m.service_id})",
+                cap_label,
+                str(m.tid),
+                str(m.count),
+                m.title,
+                f"{m.start_delta_seconds:.0f}s",
+            )
+            grouped.setdefault((m.tid, m.count), []).append((f, meta.has_caption, m.title))
+        elif res.error:
+            table.add_row(f.name, meta.service_name or "-", cap_label, "-", "-", f"[red]error: {res.error}[/red]", "-")
+        else:
+            table.add_row(f.name, meta.service_name or "-", cap_label, "-", "-", "[dim]unmatched[/dim]", "-")
 
     console.print(table)
 

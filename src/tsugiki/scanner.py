@@ -10,18 +10,21 @@ import logging
 import os
 import shutil
 import time
+from collections.abc import Sequence
 from pathlib import Path
 
 from tsugiki.audio_sync import synchronize_ts_audio
 from tsugiki.chapters import find_chapter_file
 from tsugiki.config import TsugikiConfig
-from tsugiki.models import InjectionResult
+from tsugiki.models import InjectionResult, TSMetadata
 from tsugiki.state import RecordingRow, StateStore
 from tsugiki.syoboi import SyoboiClient
 from tsugiki.ts import extract_captions, inject_captions, inspect_ts
 from tsugiki.vad_sync import synchronize_with_chapters_vad
 
 logger = logging.getLogger(__name__)
+
+INDEX_CHUNK_SIZE = 50
 
 
 def build_output_path(target_path: Path, cfg: TsugikiConfig) -> Path:
@@ -196,67 +199,119 @@ class TsugikiScanner:
 
         return already_settled
 
-    def index_file(self, path: Path) -> RecordingRow | None:
-        """Inspect a settled TS file with ariblib and resolve via Syoboi Calendar."""
-        path = path.resolve()
-        if not path.exists():
-            return None
-        st = path.stat()
-        if self.store.is_unchanged(path, st.st_size, st.st_mtime):
-            return self.store.get(path)
-
-        logger.info("Indexing TS file: %s", path.name)
-        try:
-            meta = inspect_ts(path, scan_captions=True)
-        except Exception as exc:
-            logger.exception("Failed to inspect TS %s: %s", path.name, exc)
-            return None
-
-        station = self.syoboi.lookup_station(meta.program_number)
-        if _is_excluded_channel(
+    def _is_meta_excluded(self, meta: TSMetadata) -> bool:
+        station = self.syoboi.lookup_station(meta.program_number, onid=meta.original_network_id)
+        return _is_excluded_channel(
             meta.program_number, station.name if station else None, meta.service_name, self.cfg
-        ):
-            logger.info("Skipping excluded channel %r (SID=%s): %s", meta.service_name, meta.program_number, path.name)
-            return self.store.upsert_indexed(meta, None, mtime=st.st_mtime, status="excluded")
+        )
 
-        match = None
-        lookup_err: str | None = None
-        try:
-            match = self.syoboi.resolve_recording(meta)
-        except Exception as exc:
-            lookup_err = str(exc)
-            logger.warning("Syoboi lookup failed for %s: %s", path.name, exc)
+    def index_files(
+        self,
+        paths: Sequence[Path],
+        *,
+        chunk_size: int = INDEX_CHUNK_SIZE,
+    ) -> list[RecordingRow]:
+        """Inspect settled TS files (fast sampled index) and batch-resolve via Syoboi Calendar.
 
-        if lookup_err is not None:
-            return self.store.upsert_indexed(
-                meta, None, mtime=st.st_mtime, status="lookup_error", error_message=lookup_err
-            )
+        Processes files in chunks so progress is committed incrementally to SQLite and
+        interrupted library scans resume cleanly.
+        """
+        rows: list[RecordingRow] = []
+        total = len(paths)
+        step = max(1, chunk_size)
 
-        if match is not None:
-            logger.info(
-                "Matched %s -> TID=%d #%d (%s) ch=%s(ChID=%d, SID=%d) Δt=%.0fs has_caption=%s (%d stmts)",
-                path.name,
-                match.tid,
-                match.count,
-                match.title,
-                match.ch_name,
-                match.ch_id,
-                match.service_id,
-                match.start_delta_seconds,
-                meta.has_caption,
-                meta.caption_main_body_count,
-            )
-        else:
-            logger.info(
-                "No Syoboi match for %s (SID=%s, svc=%r, start=%s, has_caption=%s)",
-                path.name,
-                meta.program_number,
-                meta.service_name,
-                meta.start_time,
-                meta.has_caption,
-            )
+        for start in range(0, total, step):
+            chunk = paths[start : start + step]
+            if total > step:
+                logger.info(
+                    "Indexing chunk %d..%d / %d file(s)...",
+                    start + 1,
+                    min(start + step, total),
+                    total,
+                )
+            pending: list[tuple[TSMetadata, float]] = []
 
-        return self.store.upsert_indexed(meta, match, mtime=st.st_mtime)
+            for raw_path in chunk:
+                path = raw_path.resolve()
+                if not path.exists():
+                    continue
+                st = path.stat()
+                if self.store.is_unchanged(path, st.st_size, st.st_mtime):
+                    existing = self.store.get(path)
+                    if existing is not None:
+                        rows.append(existing)
+                    continue
+
+                logger.info("Indexing TS file: %s", path.name)
+                try:
+                    meta = inspect_ts(
+                        path,
+                        scan_captions=True,
+                        fast_index=True,
+                        skip_captions_if=self._is_meta_excluded,
+                    )
+                except Exception as exc:
+                    logger.exception("Failed to inspect TS %s: %s", path.name, exc)
+                    continue
+
+                if self._is_meta_excluded(meta):
+                    logger.info(
+                        "Skipping excluded channel %r (SID=%s): %s",
+                        meta.service_name,
+                        meta.program_number,
+                        path.name,
+                    )
+                    rows.append(self.store.upsert_indexed(meta, None, mtime=st.st_mtime, status="excluded"))
+                    continue
+
+                pending.append((meta, st.st_mtime))
+
+            if not pending:
+                continue
+
+            resolutions = self.syoboi.resolve_recordings([meta for meta, _ in pending])
+            for (meta, mtime), res in zip(pending, resolutions, strict=True):
+                if res.error is not None:
+                    rows.append(
+                        self.store.upsert_indexed(
+                            meta, None, mtime=mtime, status="lookup_error", error_message=res.error
+                        )
+                    )
+                    continue
+
+                match = res.match
+                if match is not None:
+                    logger.info(
+                        "Matched %s -> TID=%d #%d (%s) ch=%s(ChID=%d, SID=%d) Δt=%.0fs has_caption=%s (%d stmts)",
+                        meta.path.name,
+                        match.tid,
+                        match.count,
+                        match.title,
+                        match.ch_name,
+                        match.ch_id,
+                        match.service_id,
+                        match.start_delta_seconds,
+                        meta.has_caption,
+                        meta.caption_main_body_count,
+                    )
+                else:
+                    logger.info(
+                        "No Syoboi match for %s (SID=%s, svc=%r, start=%s, has_caption=%s)",
+                        meta.path.name,
+                        meta.program_number,
+                        meta.service_name,
+                        meta.start_time,
+                        meta.has_caption,
+                    )
+
+                rows.append(self.store.upsert_indexed(meta, match, mtime=mtime))
+
+        return rows
+
+    def index_file(self, path: Path) -> RecordingRow | None:
+        """Inspect a single settled TS file with ariblib and resolve via Syoboi Calendar."""
+        rows = self.index_files([path])
+        return rows[0] if rows else None
 
     def process_ready_pairs(self) -> list[InjectionResult]:
         """Find all matched `(TID, Count)` episodes with captioned+uncaptioned recordings and inject."""
@@ -385,6 +440,5 @@ class TsugikiScanner:
         self.store.prune_missing_files()
         candidates = self.discover_files()
         settled = self.filter_settled_candidates(candidates, ignore_settle=ignore_settle)
-        for p in settled:
-            self.index_file(p)
+        self.index_files(settled)
         return self.process_ready_pairs()
