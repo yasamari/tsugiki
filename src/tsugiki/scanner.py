@@ -264,6 +264,12 @@ class TsugikiScanner:
                             fast_index=True,
                             skip_captions_if=self._is_meta_excluded,
                         )
+                    except OSError as exc:
+                        logger.warning("Skipping unreadable TS %s: %s", path.name, exc)
+                        if summary is not None:
+                            summary.inspect_errors += 1
+                        rep.on_index_item("inspect_error")
+                        continue
                     except Exception as exc:
                         logger.exception("Failed to inspect TS %s: %s", path.name, exc)
                         if summary is not None:

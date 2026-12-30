@@ -286,14 +286,24 @@ def match(
 
     with RichProgressReporter(console, enabled=not no_progress) as reporter:
         reporter.on_index_start(len(ts_files))
-        metas = []
+        inspected: list[tuple[Path, object]] = []
+        inspect_errors: dict[Path, str] = {}
         for f in ts_files:
             reporter.on_inspect_file(f)
-            metas.append(inspect_ts(f, scan_captions=True, fast_index=True))
+            try:
+                meta = inspect_ts(f, scan_captions=True, fast_index=True)
+            except Exception as exc:
+                logging.getLogger(__name__).warning("Skipping unreadable TS %s: %s", f.name, exc)
+                inspect_errors[f] = str(exc)
+                reporter.on_index_item("inspect_error")
+                continue
+            inspected.append((f, meta))
             reporter.on_index_item("inspected")
+
+        metas = [meta for _, meta in inspected]
         reporter.on_syoboi_batch(len(metas))
         with SyoboiClient(cache_db_path=cache_db) as client:
-            resolutions = client.resolve_recordings(metas)
+            resolutions = client.resolve_recordings(metas)  # type: ignore[arg-type]
         for res in resolutions:
             if res.error is not None:
                 reporter.on_index_item("lookup_error", advance=0)
@@ -303,9 +313,17 @@ def match(
                 reporter.on_index_item("no_match", advance=0)
         reporter.on_index_end()
 
-    for f, meta, res in zip(ts_files, metas, resolutions, strict=True):
+    resolved_by_path = {
+        f: (meta, res) for (f, meta), res in zip(inspected, resolutions, strict=True)
+    }
+
+    for f in ts_files:
+        if f in inspect_errors:
+            table.add_row(f.name, "-", "-", "-", "-", f"[red]unreadable: {inspect_errors[f]}[/red]", "-")
+            continue
+        meta, res = resolved_by_path[f]
         m = res.match
-        cap_label = f"[green]YES ({meta.caption_main_body_count})[/green]" if meta.has_caption else "[yellow]NO[/yellow]"
+        cap_label = f"[green]YES ({meta.caption_main_body_count})[/green]" if meta.has_caption else "[yellow]NO[/yellow]"  # type: ignore[attr-defined]
         if m:
             table.add_row(
                 f.name,
@@ -316,11 +334,11 @@ def match(
                 m.title,
                 f"{m.start_delta_seconds:.0f}s",
             )
-            grouped.setdefault((m.tid, m.count), []).append((f, meta.has_caption, m.title))
+            grouped.setdefault((m.tid, m.count), []).append((f, meta.has_caption, m.title))  # type: ignore[attr-defined]
         elif res.error:
-            table.add_row(f.name, meta.service_name or "-", cap_label, "-", "-", f"[red]error: {res.error}[/red]", "-")
+            table.add_row(f.name, meta.service_name or "-", cap_label, "-", "-", f"[red]error: {res.error}[/red]", "-")  # type: ignore[attr-defined]
         else:
-            table.add_row(f.name, meta.service_name or "-", cap_label, "-", "-", "[dim]unmatched[/dim]", "-")
+            table.add_row(f.name, meta.service_name or "-", cap_label, "-", "-", "[dim]unmatched[/dim]", "-")  # type: ignore[attr-defined]
 
     console.print(table)
 
