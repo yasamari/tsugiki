@@ -3,33 +3,10 @@
   python3Packages,
   ffmpeg-headless,
   makeWrapper,
-  ariblib-src,
+  ariblib,
   silero-vad-src,
 }:
 
-let
-  ariblib = python3Packages.buildPythonPackage {
-    pname = "ariblib";
-    version = "0.2.0-unstable-2026-04-01";
-    pyproject = true;
-    src = ariblib-src;
-
-    build-system = [
-      python3Packages.setuptools
-    ];
-
-    # ariblib ships without an automated test suite requiring TS fixtures
-    doCheck = false;
-
-    pythonImportsCheck = [ "ariblib" ];
-
-    meta = with lib; {
-      description = "Python implementation of ARIB STD-B10 and ARIB STD-B24 (tsukumijima fork)";
-      homepage = "https://github.com/tsukumijima/ariblib";
-      license = licenses.mit;
-    };
-  };
-in
 python3Packages.buildPythonApplication {
   pname = "tsugiki";
   version = "0.1.0";

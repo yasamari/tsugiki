@@ -4,8 +4,8 @@
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
     flake-utils.url = "github:numtide/flake-utils";
-    ariblib-src = {
-      url = "github:tsukumijima/ariblib";
+    dtv-nix = {
+      url = "github:yasamari/dtv-nix";
       flake = false;
     };
     silero-vad-src = {
@@ -19,15 +19,16 @@
       self,
       nixpkgs,
       flake-utils,
-      ariblib-src,
+      dtv-nix,
       silero-vad-src,
     }:
     flake-utils.lib.eachDefaultSystem (
       system:
       let
         pkgs = nixpkgs.legacyPackages.${system};
+        ariblib = pkgs.callPackage "${dtv-nix}/packages/python/ariblib" { };
         tsugiki = pkgs.callPackage ./nix/package.nix {
-          inherit ariblib-src silero-vad-src;
+          inherit ariblib silero-vad-src;
         };
       in
       {

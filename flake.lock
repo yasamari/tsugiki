@@ -1,18 +1,18 @@
 {
   "nodes": {
-    "ariblib-src": {
+    "dtv-nix": {
       "flake": false,
       "locked": {
-        "lastModified": 1794429091,
-        "narHash": "sha256-yFcP9bPGm0vISmDTcKV1VESh1XQj3rps+S+tE5gjZgI=",
-        "owner": "tsukumijima",
-        "repo": "ariblib",
-        "rev": "bb3c696ffa09ca138410bb53166579b279131939",
+        "lastModified": 1798681205,
+        "narHash": "sha256-P5Eq9E1iTHpRnRYOmdkKk+WPxU+B6oWff9Krx5Ndblw=",
+        "owner": "yasamari",
+        "repo": "dtv-nix",
+        "rev": "198c4368fc867e2df4f87564578c2ea102f40407",
         "type": "github"
       },
       "original": {
-        "owner": "tsukumijima",
-        "repo": "ariblib",
+        "owner": "yasamari",
+        "repo": "dtv-nix",
         "type": "github"
       }
     },
@@ -52,7 +52,7 @@
     },
     "root": {
       "inputs": {
-        "ariblib-src": "ariblib-src",
+        "dtv-nix": "dtv-nix",
         "flake-utils": "flake-utils",
         "nixpkgs": "nixpkgs",
         "silero-vad-src": "silero-vad-src"
