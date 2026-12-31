@@ -6,7 +6,8 @@
     flake-utils.url = "github:numtide/flake-utils";
     dtv-nix = {
       url = "github:yasamari/dtv-nix";
-      flake = false;
+      inputs.nixpkgs.follows = "nixpkgs";
+      inputs.flake-utils.follows = "flake-utils";
     };
     silero-vad-src = {
       url = "github:snakers4/silero-vad";
@@ -26,7 +27,7 @@
       system:
       let
         pkgs = nixpkgs.legacyPackages.${system};
-        ariblib = pkgs.callPackage "${dtv-nix}/packages/python/ariblib" { };
+        ariblib = dtv-nix.packages.${system}.ariblib;
         tsugiki = pkgs.callPackage ./nix/package.nix {
           inherit ariblib silero-vad-src;
         };
