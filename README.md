@@ -66,7 +66,7 @@ uv run pytest
 {
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
-    tsugiki.url = "github:owner/tsugiki";
+    tsugiki.url = "github:yasamari/tsugiki";
   };
 
   outputs = { nixpkgs, tsugiki, ... }: {
